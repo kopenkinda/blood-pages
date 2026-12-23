@@ -3,6 +3,7 @@
 Agents publish HTML pages here over MCP; each republish is a new revision. Read README.md first.
 It is a Blood server in `server/`, a React app with shadcn/ui in `src/`, and one SQLite file.
 This repository is public: no addresses, paths or keys of a real installation in it.
+Push to GitHub. The repository on TanStack Source is synced with it, and its `main` follows.
 
 ## How we work
 
