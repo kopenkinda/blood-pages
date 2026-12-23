@@ -1,0 +1,107 @@
+/// Text rules that JavaScript set and stored data already follows: what counts as a space, and
+/// lengths cut in UTF-16 units. Titles and names written before the server was in Blood used them.
+namespace pages
+
+/// Whether JavaScript's `\s` and `trim` treat `c` as white space.
+fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+/// `s` without white space around it.
+fn trimmed(s: str) -> str {
+    let from: u64 = s.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        if !is_space(c.c) {
+            if at < from { from = at }
+            to = at + c.len
+        }
+        at += c.len
+    }
+    if from < to { s[from..to].clone() } else { "" }
+}
+
+/// `s` with every run of white space as one space.
+fn single_spaced(s: str) -> str {
+    let out: str = ""
+    let gap = false
+    for c in s.chars() {
+        if is_space(c) {
+            if !gap { out.push(" ") }
+        } else {
+            out.push_scalar(c)
+        }
+        gap = is_space(c)
+    }
+    out
+}
+
+/// The start of `s` that fits in `max` UTF-16 units.
+fn cut(s: str, max: u64) -> str {
+    let units: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        units += if c.c > 0xFFFF { 2 } else { 1 }
+        if units > max { return s[0..at].clone() }
+        at += c.len
+    }
+    s.clone()
+}
+
+/// The first place at or after `from` where `needle`, given in lowercase, stands in `s` in any case.
+fn find_any_case(s: str, needle: str, from: u64) -> Option<u64> {
+    let bytes: [u8] = s
+    let first = needle.byte(0)
+    let at = from
+    loop {
+        // Every needle here starts with "<", which has no other case, so this skips quickly.
+        at = std.bytes.find_byte(bytes, at, bytes.len(), first)
+        if at + needle.len() > bytes.len() { return .None }
+        if std.bytes.eq_ignore_ascii_case(bytes, at, at + needle.len(), needle) { return .Some(at) }
+        at += 1
+    }
+}
+
+/// Where the tag that starts at `at` ends, just past its ">".
+fn tag_end(s: str, at: u64) -> Option<u64> {
+    let bytes: [u8] = s
+    let close = std.bytes.find_byte(bytes, at, bytes.len(), '>')
+    if close < bytes.len() { .Some(close + 1) } else { .None }
+}
+
+/// `s` with its %XX escapes decoded, or as it is when they make no sense.
+fn percent_decoded(s: str) -> str {
+    let out: str = ""
+    std.url.decode_segment(s, mut out) ?? return s.clone()
+    out
+}
+
+/// `t`, in milliseconds since 1970, as JavaScript's `toISOString` writes it.
+fn iso(t: i64) -> str {
+    let when = std.time.utc(std.time.Timestamp { ns: t * 1_000_000 })
+    let out: str = std.time.format_civil(when, "%Y-%m-%dT%H:%M:%S")
+    let ms = (t % 1000).to_u64()
+    out.push(".")
+    if ms < 100 { out.push("0") }
+    if ms < 10 { out.push("0") }
+    out.push_u64(ms)
+    out.push("Z")
+    out
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000
+}
+
+fn sha256_hex(s: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(s))
+}
+
+/// Random bytes as text: a token nobody can guess.
+fn secret(bytes: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.base64_str(std.sys.Random.bytes(bytes)?, .UrlNoPad)
+}

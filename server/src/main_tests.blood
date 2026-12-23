@@ -1,0 +1,72 @@
+namespace pages
+
+// The whole server without its socket: what a browser, an agent's app and a stranger each get.
+
+fn ask(token: str, body: str) -> http.TestReq {
+    http.TestReq.post("/mcp").header("Authorization", "Bearer $token").header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream").body_text(body)
+}
+
+test "a stranger gets neither the owner's API, nor the tools, nor a protected page's title" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, Site.Of("https://pages.example", "key"), App.In("/nowhere"), std.sys.MemFs, Memory.Live(0), http.Client.Stub(.empty()), Server } {
+        prepare_db()?
+        prepare_cookie_secret()?
+        let _ = publish(Publish { slug: "plan", title: .Some("Surprise party"), note: .None, password: .Set("hunter22"), by: "Claude", replace: false }, "<p>shh")?
+        let server = http.TestServer.new()?
+        assert server.get("/api/pages").status == 401
+        assert server.get("/api/agents").status == 401
+        assert server.call(ask("nope", "{}")).status == 401
+        let page = server.get("/p/plan")
+        assert page.status == 401
+        assert !page.body_text()?.contains("Surprise")
+        assert server.call(http.TestReq.get("/p/plan").header("Cookie", "pages_key=key")).status == 200
+    }
+}
+
+test "an agent's page is always sandboxed, so its scripts cannot act as the owner" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, Site.Of("https://pages.example", "key"), App.In("/nowhere"), std.sys.MemFs, Memory.Live(0), http.Client.Stub(.empty()), Server } {
+        prepare_db()?
+        let _ = publish(Publish { slug: "plan", title: .None, note: .None, password: .Keep, by: "Claude", replace: false }, "<!doctype html><head></head>hi")?
+        let server = http.TestServer.new()?
+        for address in ["/p/plan", "/p/plan/", "/p/plan/1"] {
+            let policy: str = (server.get(address).header("Content-Security-Policy") ?? "").to_owned()
+            assert policy.starts_with("sandbox ")
+            assert !policy.contains("allow-same-origin")
+        }
+    }
+}
+
+test "both generations of the protocol list an agent's own tools and refuse the others" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, Site.Of("https://pages.example", "key"), App.In("/nowhere"), std.sys.MemFs, Memory.Live(0), http.Client.Stub(.empty()), Server } {
+        prepare_db()?
+        let (_, token) = mint("Reader", ["list_pages"])?
+        let server = http.TestServer.new()?
+
+        let old = server.call(ask(token, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")).body_text()?
+        assert old.starts_with("event: message\ndata: {") && old.contains("\"list_pages\"") && !old.contains("\"delete_page\"")
+        let refused = server.call(ask(token, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_page\",\"arguments\":{\"slug\":\"x\"}}}")).body_text()?
+        assert refused.contains("Tool delete_page not found")
+
+        let meta = "\"_meta\":{\"$VERSION_KEY\":\"$MODERN\",\"$CAPABILITIES_KEY\":{}}"
+        let new = server.call(ask(token, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$meta}}").header("MCP-Protocol-Version", MODERN).header("Mcp-Method", "tools/list")).body_text()?
+        assert new.starts_with("{\"result\"") && new.contains("\"list_pages\"") && !new.contains("\"delete_page\"")
+    }
+}
+
+// An upload address is a credential anyone holding it can use.
+test "an upload address publishes the file byte for byte, once, and a generated password comes back in the tool's answer" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, Site.Of("https://pages.example", "test"), Memory.Live(0) } {
+        prepare_db()?
+        let sent = std.json.Value.parse("{\"slug\":\"from-disk\",\"note\":\"Uploaded\",\"password\":\"generate\"}")?
+        let asked = std.json.Value.parse(run_tool("publish_page", sent, "Claude")?)?
+        assert (asked.get("password")?.as_str() ?? "").len() == 19
+        let address = asked.get("uploadUrl")?.as_str() ?? ""
+        let token: str = address[(address.rfind("/") ?? 0) + 1..].clone()
+        // A byte order mark and non-ASCII text, which a careless decode would change.
+        let file = "\u{FEFF}<title>Отчёт</title>"
+        let done = receive_upload(token, file)?
+        assert done.status == 200
+        assert done.body.contains(sha256_hex(file)) && done.body.contains("\"protected\":true") && !done.body.contains("\"password\"")
+        assert receive_upload(token, file)?.status == 404
+    }
+}

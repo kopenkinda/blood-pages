@@ -1,0 +1,547 @@
+/// The MCP server agents connect to, at /mcp. Each agent sees the tools the user gave it in the
+/// owner's app and no others: they are read from its row on every request, so a change there holds
+/// from the agent's next message, and nothing it was not given can be listed or called.
+///
+/// It speaks two generations of the protocol. An app of the 2025 ones ("legacy" here) starts with
+/// `initialize` and reads each answer from an event stream. One of 2026-07-28 ("modern") describes
+/// itself in every request's `_meta`, repeats the method in headers, and gets plain JSON.
+///
+/// An agent's app may keep the tool list it fetched. Three things tell it to fetch again: a change in
+/// the app sends notifications/tools/list_changed to apps listening for it, a deploy that changed the
+/// tools does the same as they reconnect, and serverInfo's version changes with the agent's tools.
+namespace pages
+
+const MODERN: str = "2026-07-28"
+const LEGACY: [str; 5] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
+/// How long after a deploy that changed the tools reconnecting listeners are told.
+const TOOLS_CHANGED_WINDOW: i64 = 15 * 60_000
+const MAX_BATCH: u64 = 100
+const MAX_LISTENERS: u64 = 1024
+
+const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+const CLIENT_KEY: str = "io.modelcontextprotocol/clientInfo"
+const CAPABILITIES_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+const LOG_LEVEL_KEY: str = "io.modelcontextprotocol/logLevel"
+const LOG_LEVELS: [str; 8] = ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"]
+
+const BAD_REQUEST: i64 = -32000
+const INVALID_REQUEST: i64 = -32600
+const METHOD_NOT_FOUND: i64 = -32601
+const INVALID_PARAMS: i64 = -32602
+const INTERNAL: i64 = -32603
+const HEADER_MISMATCH: i64 = -32020
+const UNSUPPORTED_VERSION: i64 = -32022
+
+// The tools as agents see them.
+
+priv fn json(s: str) -> str { std.json.encode(s) }
+
+priv fn required_field(t: Tool) -> str { if t.required.is_empty() { "" } else { ",\"required\":${t.required}" } }
+
+const SCHEMA_DIALECT: str = "\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\""
+
+/// `tools` as tools/list gives them.
+priv fn listing(tools: Vec<Tool>) -> str {
+    let out: str = "\"tools\":["
+    for t in tools {
+        if !out.ends_with("[") { out.push(",") }
+        out.push("{\"name\":${json(t.name)},\"title\":${json(t.title)},\"description\":${json(t.description)},\"inputSchema\":{\"type\":\"object\",$SCHEMA_DIALECT,\"properties\":{${t.properties}}${required_field(t)}},\"annotations\":{\"readOnlyHint\":${t.read_only},\"destructiveHint\":${t.destructive},\"openWorldHint\":false}}")
+    }
+    out.push("]")
+    out
+}
+
+/// Changes when anything an agent sees of `tools` does.
+fn fingerprint(tools: Vec<Tool>) -> str {
+    let out: str = "["
+    for t in tools {
+        if out.len() > 1 { out.push(",") }
+        out.push("[${json(t.name)},${json(t.description)},${t.read_only},${t.destructive},{$SCHEMA_DIALECT,\"type\":\"object\",\"properties\":{${t.properties}}${required_field(t)},\"additionalProperties\":false}]")
+    }
+    out.push("]")
+    sha256_hex(out)[0..12].clone()
+}
+
+priv fn tools_of(agent: Agent) -> Vec<Tool> {
+    let tools = catalog()
+    tools.retain { t => agent.tools.contains(t.name) }
+    tools
+}
+
+priv fn server_info(tools: Vec<Tool>) -> str {
+    "{\"name\":\"pages\",\"title\":\"pages\",\"version\":\"1.0.0+${fingerprint(tools)}\"}"
+}
+
+/// What both generations are told about the server, as fields of their first answer.
+priv fn capabilities() -> str { "\"capabilities\":{\"tools\":{\"listChanged\":true}}" }
+
+priv fn instructions(tools: Vec<Tool>) -> str {
+    let allowed = if tools.is_empty() {
+        "The user has not allowed this agent any tools yet. They can, in the site's app, under Agents."
+    } else {
+        "You see only the tools the user allowed for you. They can change that at any time, and the list then changes with it."
+    }
+    "\"instructions\":${json("${trimmed(INSTRUCTIONS)}\n\n$allowed")}"
+}
+
+// Answers.
+
+/// A request that failed, as JSON-RPC says it.
+struct RpcError { code: i64, message: str }
+
+const EVENT_STREAM: str = "Cache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\n"
+
+fn json_reply(status: u16, body: str) -> http.Response {
+    http.Response { status, content_type: "application/json", headers: "", body: .Text(body.clone()) }
+}
+
+priv fn event_reply(frames: str) -> http.Response {
+    http.Response { status: 200, content_type: "text/event-stream", headers: EVENT_STREAM, body: .Text(frames.clone()) }
+}
+
+priv fn frame(message: str) -> str { "event: message\ndata: $message\n\n" }
+
+/// An error found before any method ran. `data` is JSON, or empty; `id` is the request's, as JSON.
+priv fn refusal(status: u16, code: i64, message: str, data: str, id: str) -> http.Response {
+    let more = if data.is_empty() { "" } else { ",\"data\":$data" }
+    json_reply(status, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":$code,\"message\":${json(message)}$more},\"id\":$id}")
+}
+
+priv fn mismatch(header: str, body: str, id: str) -> http.Response {
+    refusal(400, HEADER_MISMATCH, "Bad Request: the request headers and body disagree: $body", "{\"mismatch\":{\"header\":${json(header)},\"body\":${json(body)}}}", id)
+}
+
+// Reading messages.
+
+@derive(Copy)
+enum Message { Request, Notification, Response }
+
+priv fn member(v: Option<view std.json.Value>, name: str) -> Option<view std.json.Value> { v?.get_view(name) }
+
+priv fn is_text(v: Option<view std.json.Value>) -> bool { match v { .Some(x) => x.is_str(), .None => false } }
+priv fn is_object(v: Option<view std.json.Value>) -> bool { match v { .Some(x) => x.is_object(), .None => false } }
+
+/// A whole number JavaScript can hold exactly.
+priv fn is_integer(v: std.json.Value) -> bool {
+    let n = v.as_f64() ?? return false
+    n == n.floor() && n.abs() <= 9007199254740991.0
+}
+
+/// What kind of JSON-RPC message `v` is, or `.None` when it is not one.
+priv fn message_kind(v: std.json.Value) -> Option<Message> {
+    if v.get_view("jsonrpc")?.as_str()? != "2.0" { return .None }
+    let id = v.get_view("id")
+    let identified = match id { .Some(x) => x.is_str() || is_integer(x), .None => false }
+    if v.get_view("method") is .Some(_) {
+        if !is_text(v.get_view("method")) { return .None }
+        let params = v.get_view("params")
+        if params is .Some(_) && !is_object(params) { return .None }
+        let fields: u64 = if params is .Some(_) { 3 } else { 2 }
+        if id is .None { return if v.len() == fields { .Some(.Notification) } else { .None } }
+        return if identified && v.len() == fields + 1 { .Some(.Request) } else { .None }
+    }
+    if identified && v.len() == 3 && (is_object(v.get_view("result")) || is_object(v.get_view("error"))) { .Some(.Response) } else { .None }
+}
+
+/// The id to answer `v` with, as JSON: its own when it is a call of some kind, however malformed.
+priv fn id_of(v: std.json.Value) -> str {
+    if !is_text(v.get_view("method")) { return "null" }
+    match v.get_view("id") {
+        .Some(id) if id.is_str() || id.is_number() => id.encode()
+        _ => "null"
+    }
+}
+
+/// Something in a request that is not what the protocol says, written as the 2025 SDK writes it.
+priv fn issue_text(path: str, expected: str, got: Option<view std.json.Value>) -> str {
+    let steps: str = ""
+    for step in path.split(".") {
+        if !steps.is_empty() { steps.push(",") }
+        steps.push("\n      \"$step\"")
+    }
+    "  {\n    \"expected\": \"$expected\",\n    \"code\": \"invalid_type\",\n    \"path\": [$steps\n    ],\n    \"message\": \"Invalid input: expected $expected, received ${kind_name(got)}\"\n  }"
+}
+
+priv fn issues_text(issues: Vec<str>) -> str { "[\n${std.text.join(issues, ",\n")}\n]" }
+
+// The methods.
+
+/// Runs one method and gives its result as a JSON object still open at its end, so each generation
+/// can close it its own way.
+priv fn perform(method: str, params: Option<view std.json.Value>, agent: Agent, tools: Vec<Tool>, modern: bool) -> str
+    needs { sql.Db, Site, Memory, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { RpcError }
+{
+    match method {
+        "tools/list" => {
+            let cursor = member(params, "cursor")
+            if cursor is .Some(c) && !c.is_str() { fail RpcError { code: INTERNAL, message: issues_text([issue_text("params.cursor", "string", cursor)]) } }
+            "{${listing(tools)}"
+        }
+        "tools/call" => call_tool(params, agent, tools)?
+        "server/discover" if modern => "{\"supportedVersions\":[\"$MODERN\"],${capabilities()},${instructions(tools)}"
+        "initialize" if !modern => initialize(params, tools)?
+        "ping" if !modern => "{"
+        _ => fail RpcError { code: METHOD_NOT_FOUND, message: "Method not found" }
+    }
+}
+
+priv fn initialize(params: Option<view std.json.Value>, tools: Vec<Tool>) -> str fails { RpcError } {
+    let issues: Vec<str> = []
+    let asked: str = ""
+    if params is .Some(p) {
+        let version = p.get_view("protocolVersion")
+        if version is .Some(v) && v.as_str() is .Some(s) { asked = s } else { issues.push(issue_text("params.protocolVersion", "string", version)) }
+        let offered = p.get_view("capabilities")
+        if !is_object(offered) { issues.push(issue_text("params.capabilities", "object", offered)) }
+        let client = p.get_view("clientInfo")
+        if client is .Some(c) && c.is_object() {
+            for field in ["name", "version"] {
+                if !is_text(c.get_view(field)) { issues.push(issue_text("params.clientInfo.$field", "string", c.get_view(field))) }
+            }
+        } else {
+            issues.push(issue_text("params.clientInfo", "object", client))
+        }
+    } else {
+        issues.push(issue_text("params", "object", .None))
+    }
+    if !issues.is_empty() { fail RpcError { code: INTERNAL, message: issues_text(issues) } }
+    let version = if is_legacy_version(asked) { asked } else { LEGACY[0] }
+    "{\"protocolVersion\":\"$version\",${capabilities()},\"serverInfo\":${server_info(tools)},${instructions(tools)}"
+}
+
+priv fn is_legacy_version(version: str) -> bool {
+    for v in LEGACY { if v == version { return true } }
+    false
+}
+
+/// What an agent hears when a tool failed for a reason of the server's own, which goes to the log.
+priv fn tool_failed(tool: str, why: str) -> str needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$tool failed: $why")
+    "The server could not do this. Try again later."
+}
+
+priv fn call_tool(params: Option<view std.json.Value>, agent: Agent, tools: Vec<Tool>) -> str
+    needs { sql.Db, Site, Memory, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { RpcError }
+{
+    let issues: Vec<str> = []
+    let name: str = ""
+    let nothing: std.json.Value = std.json.object().finish()
+    let arguments = member(params, "arguments")
+    if params is .Some(p) {
+        let given = p.get_view("name")
+        if given is .Some(v) && v.as_str() is .Some(s) { name = s } else { issues.push(issue_text("params.name", "string", given)) }
+        if arguments is .Some(a) && !a.is_object() { issues.push(issue_text("params.arguments", "record", arguments)) }
+    } else {
+        issues.push(issue_text("params", "object", .None))
+    }
+    if !issues.is_empty() { fail RpcError { code: INVALID_PARAMS, message: "Invalid tools/call request: ${issues_text(issues)}" } }
+    if !tools.any({ t => t.name == name }) { fail RpcError { code: INVALID_PARAMS, message: "Tool $name not found" } }
+
+    let failed = try {
+        let result = run_tool(name, arguments ?? nothing, agent.name)?
+        return "{\"content\":[{\"type\":\"text\",\"text\":${json(result)}}],\"structuredContent\":$result"
+    } catch {
+        Refused { message } => message.clone()
+        std.os.Errno { code } => tool_failed(name, "system error $code")
+        e => tool_failed(name, "$e")
+    }
+    "{\"content\":[{\"type\":\"text\",\"text\":${json(failed)}}],\"isError\":true"
+}
+
+// One request to /mcp.
+
+priv fn unauthorized(error: str) -> http.Response needs { Site } {
+    let known = !error.is_empty()
+    let name = if known { error.clone() } else { "unauthorized" }
+    let advice = if known { "Connect this agent again in its app" } else { "Connect this agent first" }
+    let detail = if known { "error=\"$error\", " } else { "" }
+    json_reply(401, "{\"error\":\"$name\",\"error_description\":\"$advice\"}")
+        .with_header("WWW-Authenticate", "Bearer ${detail}resource_metadata=\"${Site.url()}/.well-known/oauth-protected-resource/mcp\"")
+}
+
+/// The agent behind a request, or the answer that turns it away. It looks only at the request's
+/// head, so a stranger is refused before a body is read.
+fn mcp_caller(req: http.Request) -> Result<Agent, http.Response> needs { sql.Db, Site, std.sys.Clock } fails { sql.Error } {
+    // DNS rebinding protection, as the transport spec asks: a page on another site may not talk to this endpoint.
+    if req.header("origin") is .Some(origin) && !origin.is_empty() && !is_own_origin(origin) {
+        return .Err(http.Response.text(403, "Forbidden origin").with_content_type("text/plain;charset=UTF-8"))
+    }
+    if !(req.method() is .Post) { return .Err(http.Response.empty(405).with_header("Allow", "POST")) }
+    // A token made in the app may also come in the address, for apps that only take a URL.
+    let query = http.Form.parse(std.text.from_utf8_lossy(req.query()))
+    let token = bearer(req.header("authorization") ?? "") ?? http.Form.get_cloned(query, "token") ?? ""
+    if token.is_empty() { return .Err(unauthorized("")) }
+    match authenticate(token)? {
+        .Some(agent) => .Ok(agent)
+        .None => .Err(unauthorized("invalid_token"))
+    }
+}
+
+priv fn is_own_origin(origin: str) -> bool needs { Site } {
+    let url = std.url.parse(Site.url()) ?? return false
+    url.origin() == origin
+}
+
+priv fn bearer(header: str) -> Option<str> {
+    // Compared as bytes: a header can hold any text, and cutting it inside a character would stop the server.
+    if header.len() < 8 || !std.bytes.eq_ignore_ascii_case(header, 0, 6, "bearer") || header.byte(6) != ' ' { return .None }
+    let token = trimmed(header[7..])
+    if token.is_empty() { .None } else { .Some(token) }
+}
+
+/// Answers a POST from `agent`.
+fn answer_mcp(meta: http.RequestMeta, req: http.Request, agent: Agent) -> http.Outcome
+    needs { sql.Db, Site, Memory, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let content_type = req.header("content-type") ?? ""
+    if !trimmed(content_type.split(";")[0]).eq_ignore_ascii_case("application/json") {
+        return .Reply(refusal(415, BAD_REQUEST, "Unsupported Media Type: Content-Type must be application/json", "", "null"))
+    }
+    let body = std.json.Value.parse_bytes(req.body_bytes()) ?? return .Reply(refusal(500, INTERNAL, "Internal server error", "", "null"))
+    if body.is_array() { return .Reply(batch_refusal(body) ?? legacy(req, body, agent)) }
+    match message_kind(body) {
+        .Some(.Request) => answer_request(meta, req, body, agent)
+        .Some(.Notification) => .Reply(notification_refusal(req, body) ?? legacy_unless_modern(req, body, agent))
+        .Some(.Response) => .Reply(legacy(req, body, agent))
+        .None => .Reply(refusal(400, INVALID_REQUEST, "Bad Request: the request body is not a valid JSON-RPC message", "", id_of(body)))
+    }
+}
+
+// The 2025 generation.
+
+priv fn batch_refusal(body: std.json.Value) -> Option<http.Response> {
+    if body.len() == 0 { return .Some(refusal(400, INVALID_REQUEST, "Bad Request: empty JSON-RPC batch", "", "null")) }
+    for i in 0..body.len() {
+        let message = body.at_view(i)?
+        if claim_of(message) is .Some(_) { return .Some(refusal(400, INVALID_REQUEST, "Bad Request: JSON-RPC batches may not contain requests for protocol revision $MODERN or later", "", "null")) }
+        if message_kind(message) is .None { return .Some(refusal(400, INVALID_REQUEST, "Bad Request: JSON-RPC batch contains an invalid message", "", "null")) }
+    }
+    .None
+}
+
+/// Answers one message or a batch: every request in it gets its own event.
+priv fn legacy(req: http.Request, body: std.json.Value, agent: Agent) -> http.Response
+    needs { sql.Db, Site, Memory, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let accept = req.header("accept") ?? ""
+    if !accept.contains("application/json") || !accept.contains("text/event-stream") {
+        return refusal(406, BAD_REQUEST, "Not Acceptable: Client must accept both application/json and text/event-stream", "", "null")
+    }
+    let count: u64 = if body.is_array() { body.len() } else { 1 }
+    if count > MAX_BATCH { return refusal(400, INVALID_REQUEST, "Invalid Request: Batch must not exceed $MAX_BATCH messages", "", "null") }
+    let starting = false
+    for i in 0..count {
+        if method_of(nth(body, i)) == "initialize" { starting = true }
+    }
+    if starting && count > 1 { return refusal(400, INVALID_REQUEST, "Invalid Request: Only one initialization request is allowed", "", "null") }
+    if !starting && req.header("mcp-protocol-version") is .Some(version) && !is_legacy_version(version) {
+        return refusal(400, BAD_REQUEST, "Bad Request: Unsupported protocol version: $version (supported versions: ${std.text.join([v.clone() for v in LEGACY], ", ")})", "", "null")
+    }
+    let tools = tools_of(agent)
+    let out: str = ""
+    for i in 0..count {
+        let message = nth(body, i)
+        if !(message_kind(message) is .Some(.Request)) { continue }
+        let id = id_of(message)
+        let done = try perform(method_of(message), message.get_view("params"), agent, tools, false)
+        out.push(frame(match done {
+            .Ok(result) => "{\"result\":$result},\"jsonrpc\":\"2.0\",\"id\":$id}"
+            .Err(e) => rpc_error(e, id)
+        }))
+    }
+    if out.is_empty() { http.Response.empty(202) } else { event_reply(out) }
+}
+
+priv fn rpc_error(e: RpcError, id: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":${e.code},\"message\":${json(e.message)}}}"
+}
+
+priv fn nth(body: std.json.Value, i: u64) -> view std.json.Value { if body.is_array() { body.at_view(i) ?? body } else { body } }
+
+priv fn method_of(message: std.json.Value) -> str {
+    match message.get_view("method") { .Some(m) => m.as_str() ?? "", .None => "" }
+}
+
+// The 2026 generation.
+
+priv fn meta_of(message: std.json.Value) -> Option<view std.json.Value> { message.get_view("params")?.get_view("_meta") }
+
+/// The protocol version a message says it speaks, whatever its type.
+priv fn claim_of(message: std.json.Value) -> Option<view std.json.Value> { meta_of(message)?.get_view(VERSION_KEY) }
+
+/// What is wrong with the way a request describes its app: the field, and the problem with it.
+priv fn envelope_problem(meta: std.json.Value) -> Option<(str, str)> {
+    for key in [VERSION_KEY, CAPABILITIES_KEY] {
+        if meta.get_view(key) is .None { return .Some((key.clone(), "missing")) }
+    }
+    if !is_text(meta.get_view(VERSION_KEY)) { return .Some((VERSION_KEY, wrong_type("string", meta.get_view(VERSION_KEY)))) }
+    if meta.get_view(CLIENT_KEY) is .Some(client) {
+        if !client.is_object() { return .Some((CLIENT_KEY, wrong_type("object", .Some(client)))) }
+        for field in ["name", "version"] {
+            if !is_text(client.get_view(field)) { return .Some(("$CLIENT_KEY.$field", wrong_type("string", client.get_view(field)))) }
+        }
+    }
+    if !is_object(meta.get_view(CAPABILITIES_KEY)) { return .Some((CAPABILITIES_KEY, wrong_type("object", meta.get_view(CAPABILITIES_KEY)))) }
+    if meta.get_view(LOG_LEVEL_KEY) is .Some(level) {
+        let options = [json(l) for l in LOG_LEVELS]
+        if !options.contains(level.encode()) { return .Some((LOG_LEVEL_KEY, "Invalid option: expected one of ${std.text.join(options, "|")}")) }
+    }
+    .None
+}
+
+priv fn wrong_type(expected: str, got: Option<view std.json.Value>) -> str { "Invalid input: expected $expected, received ${kind_name(got)}" }
+
+priv fn answer_request(meta: http.RequestMeta, req: http.Request, body: std.json.Value, agent: Agent) -> http.Outcome
+    needs { sql.Db, Site, Memory, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let id = id_of(body)
+    let method = method_of(body)
+    let header_version = req.header("mcp-protocol-version")
+    let named: str = header_version ?? ""
+    let names_modern = named >= MODERN
+    let problem = match meta_of(body) { .Some(m) => envelope_problem(m), .None => Option<(str, str)>.Some(("_meta", "missing")) }
+    let claim = claim_of(body)
+    let claimed: str = match claim { .Some(c) => c.as_str() ?? "", .None => "" }
+
+    if method == "initialize" && !(problem is .None && claimed >= MODERN) {
+        if names_modern { return .Reply(mismatch(named, "an initialize request (legacy handshake) was sent with a modern MCP-Protocol-Version header", id)) }
+        return .Reply(legacy(req, body, agent))
+    }
+    if claim is .None {
+        if !names_modern { return .Reply(legacy(req, body, agent)) }
+        let missing: Vec<str> = if is_object(meta_of(body)) { [k.clone() for k in [VERSION_KEY, CAPABILITIES_KEY] if member(meta_of(body), k) is .None] } else { ["_meta"] }
+        return .Reply(refusal(400, INVALID_PARAMS, "Invalid params: the MCP-Protocol-Version header names protocol revision $named, but the request is missing the required per-request envelope key(s): ${std.text.join(missing, ", ")}", "{\"envelope\":{\"missing\":${std.json.encode(missing)}}}", id))
+    }
+    if problem is .Some((key, what)) {
+        return .Reply(refusal(400, INVALID_PARAMS, "Invalid _meta envelope for protocol revision $MODERN: $key: $what", "{\"envelope\":{\"key\":${json(key)},\"problem\":${json(what)}}}", id))
+    }
+    if header_version is .Some(_) && named != claimed {
+        return .Reply(mismatch(named, "the body envelope names protocol version $claimed but the MCP-Protocol-Version header names $named", id))
+    }
+    let header_method = req.header("mcp-method")
+    if header_method is .Some(m) && m != method {
+        return .Reply(mismatch(m, "the body names method $method but the Mcp-Method header names $m", id))
+    }
+    if claimed != MODERN { return .Reply(unsupported(claimed, id)) }
+    if header_version is .None {
+        return .Reply(mismatch("(missing)", "the body envelope names protocol version $claimed but the required MCP-Protocol-Version header is absent", id))
+    }
+    if header_method is .None {
+        return .Reply(mismatch("(missing)", "the body names method $method but the required Mcp-Method header is absent", id))
+    }
+    let params = body.get_view("params")
+    if method == "tools/call" && name_mismatch(req, params, id) is .Some(answer) { return .Reply(answer) }
+
+    let tools = tools_of(agent)
+    if method == "subscriptions/listen" { return listen(meta, params, tools, id) }
+    let done = try perform(method, params, agent, tools, true)
+    match done {
+        .Ok(result) => {
+            let kept = if method == "tools/call" { "" } else { ",\"ttlMs\":0,\"cacheScope\":\"private\"" }
+            .Reply(json_reply(200, "{\"result\":$result,\"resultType\":\"complete\"$kept,\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${server_info(tools)}}},\"jsonrpc\":\"2.0\",\"id\":$id}"))
+        }
+        .Err(e) => .Reply(json_reply(if e.code == METHOD_NOT_FOUND { 404 } else { 200 }, rpc_error(e, id)))
+    }
+}
+
+priv fn unsupported(version: str, id: str) -> http.Response {
+    refusal(400, UNSUPPORTED_VERSION, "Unsupported protocol version: $version", "{\"supported\":[\"$MODERN\"],\"requested\":${json(version)}}", id)
+}
+
+/// The Mcp-Name header has to repeat the tool's name, as text or as base64 between "=?base64?" and "?=".
+priv fn name_mismatch(req: http.Request, params: Option<view std.json.Value>, id: str) -> Option<http.Response> {
+    let name: Option<str> = match member(params, "name") { .Some(n) => n.as_str(), .None => .None }
+    let header = req.header("mcp-name") ?? {
+        let wanted = name?
+        return .Some(mismatch("(missing)", "the body carries params.name=\"$wanted\" but the required Mcp-Name header is absent", id))
+    }
+    let given: str = header.clone()
+    if header.starts_with("=?base64?") && header.ends_with("?=") && header.len() >= 11 {
+        let bytes = std.enc.base64_decode_vec(header[9..header.len() - 2], .Standard) ?? []
+        given = std.text.from_utf8_slice(bytes) ?? ""
+        if given.is_empty() { return .Some(mismatch(header, "the Mcp-Name header carries an invalid Base64 sentinel value", id)) }
+    }
+    let wanted = name?
+    if given == wanted { return .None }
+    .Some(mismatch(header, "the body carries params.name=\"$wanted\" but the Mcp-Name header names \"$given\"", id))
+}
+
+/// What is wrong with a notification, or `.None` when it can be taken.
+priv fn notification_refusal(req: http.Request, body: std.json.Value) -> Option<http.Response> {
+    let method = method_of(body)
+    let named = req.header("mcp-protocol-version") ?? ""
+    let version: str = named.clone()
+    if claim_of(body) is .Some(claim) {
+        version = claim.as_str() ?? {
+            let what = wrong_type("string", .Some(claim))
+            return .Some(refusal(400, INVALID_PARAMS, "Invalid _meta envelope for protocol revision $MODERN: $VERSION_KEY: $what", "{\"envelope\":{\"key\":\"$VERSION_KEY\",\"problem\":${json(what)}}}", "null"))
+        }
+        if !named.is_empty() && named != version {
+            return .Some(mismatch(named, "the notification envelope names protocol version $version but the MCP-Protocol-Version header names $named", "null"))
+        }
+    } else if !(named >= MODERN) {
+        return .None
+    }
+    if req.header("mcp-method") is .Some(m) && m != method && version >= MODERN {
+        return .Some(mismatch(m, "the notification body names method $method but the Mcp-Method header names $m", "null"))
+    }
+    if version != MODERN { return .Some(unsupported(version, "null")) }
+    .None
+}
+
+/// Nothing here acts on a notification, so taking one is only saying so.
+priv fn legacy_unless_modern(req: http.Request, body: std.json.Value, agent: Agent) -> http.Response
+    needs { sql.Db, Site, Memory, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let modern = claim_of(body) is .Some(_) || (req.header("mcp-protocol-version") ?? "") >= MODERN
+    if modern { http.Response.empty(202) } else { legacy(req, body, agent) }
+}
+
+// Listening for changes.
+
+const SUBSCRIPTION_KEY: str = "io.modelcontextprotocol/subscriptionId"
+
+/// Opens a stream that tells the app when its tools change, once it has been told what it will hear.
+priv fn listen(meta: http.RequestMeta, params: Option<view std.json.Value>, tools: Vec<Tool>, id: str) -> http.Outcome needs { Memory, std.sys.Clock } {
+    if Memory.listener_count() >= MAX_LISTENERS { return .Reply(refusal(200, INTERNAL, "Subscription limit reached", "", id)) }
+    let filter = member(params, "notifications")
+    if !is_filter(filter) { return .Reply(refusal(200, INVALID_PARAMS, "Invalid params: 'notifications' is required and must be a valid SubscriptionFilter", "", id)) }
+    let hears_tools = match filter { .Some(f) => f.get_view("toolsListChanged") is .Some(v) && (v.as_bool() ?? false), .None => false }
+    let honored = if hears_tools { "\"toolsListChanged\":true" } else { "" }
+    let taken = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"notifications\":{$honored},\"_meta\":{\"$SUBSCRIPTION_KEY\":$id}}}"
+    let over = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resultType\":\"complete\",\"_meta\":{\"$SUBSCRIPTION_KEY\":$id,\"io.modelcontextprotocol/serverInfo\":${server_info(tools)}}}}"
+    if !hears_tools { return .Reply(event_reply("${frame(taken)}${frame(over)}")) }
+
+    let changed = frame("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\",\"params\":{\"_meta\":{\"$SUBSCRIPTION_KEY\":$id}}}")
+    let waiting = frame(taken)
+    let now = now_ms()
+    // An app reconnecting soon after a deploy changed the tools hears about it.
+    if now < Memory.tools_changed_at() + TOOLS_CHANGED_WINDOW { waiting.push(changed) }
+    Memory.listen(Listener { conn: meta.conn_id, changed, over: frame(over), waiting, sent_at: now })
+    let head = http.ResponseHead.new(200)
+    // None of these can be refused as a header.
+    head.headers.set("Content-Type", "text/event-stream") ?? ()
+    head.headers.set("Cache-Control", "no-cache, no-transform") ?? ()
+    head.headers.set("X-Accel-Buffering", "no") ?? ()
+    .Pull { head }
+}
+
+priv fn is_filter(filter: Option<view std.json.Value>) -> bool {
+    let f = filter ?? return false
+    if !f.is_object() { return false }
+    for name in ["toolsListChanged", "promptsListChanged", "resourcesListChanged"] {
+        if f.get_view(name) is .Some(v) && !v.is_bool() { return false }
+    }
+    match f.get_view("resourceSubscriptions") { .Some(v) => v.is_array(), .None => true }
+}
+
+/// Notes which tools this run offers, and gives the time they changed: now when the last run offered others, else 0.
+fn note_tools() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = fingerprint(catalog())
+    let last = kv_get("mcp:tools")?
+    if last is .Some(l) && l == now { return 0 }
+    kv_put("mcp:tools", now)?
+    now_ms()
+}

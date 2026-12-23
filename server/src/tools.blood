@@ -1,0 +1,390 @@
+/// What an agent can do here: publish pages, republish them as new revisions, and read them back.
+/// mcp.blood shows each agent the tools the owner gave it and nothing else. A file on the agent's
+/// disk can be published without passing through its context: publishing without `html` hands out a
+/// one-time upload address that publishes whatever is sent to it, with the arguments given then.
+namespace pages
+
+struct Tool {
+    name: str,
+    title: str,
+    /// For an agent that has never seen the site: what it does, and when to use it.
+    description: str,
+    /// The arguments, as the `properties` of a JSON Schema object, and which of them must be there.
+    /// The same rules are checked in this file, where each tool reads its arguments.
+    properties: str,
+    required: str,
+    /// True when it only reads. Agents' apps use this to run reads without asking.
+    read_only: bool,
+    /// True when it removes something for good.
+    destructive: bool,
+    /// Ticked for a new agent on the consent screen. Off for deleting.
+    suggested: bool,
+}
+
+const INSTRUCTIONS: str = """
+    This server publishes HTML pages for the user at a stable address, /p/<slug>.
+
+    Publishing to a slug that already exists adds a new revision: the address shows the newest one, and every earlier revision stays readable at its own address. To change a page, get_page it, edit the HTML, and publish it to the same slug with a note saying what changed.
+
+    To publish a file that is on disk, leave out `html`: the answer is a one-time upload address and a curl command that sends the file, so the document never has to pass through your context. Every publish and get_page answers with the document's sha256 and size in bytes, to compare with the local file.
+
+    A page is public unless it has a password. Protect anything personal or private. Pass password "generate" to have the server make a strong one, returned once in the answer, and tell the user the password: it is stored only as a hash and cannot be read back.
+
+    If something was published that should not have been, replace_latest_revision overwrites the latest revision, when the user allowed it. Earlier revisions cannot be changed.
+    """
+
+/// Said in both publishing tools' own descriptions, since an agent's app may show those and not the arguments'.
+const FROM_DISK: str = r#"For a file on disk, leave out html: the answer is a one-time upload address and a curl command that sends the file, so the document never passes through your context. The answer gives the stored document's sha256 and size in bytes, to compare with the file. Password "generate" makes a strong password and returns it once."#
+
+const SLUG_PROPERTY: str = r#""slug":{"type":"string","maxLength":80,"pattern":"^[a-z0-9]+(?:-[a-z0-9]+)*$","description":"The page's address: /p/<slug>. Lowercase letters, digits and single hyphens, such as trip-plan-2027"}"#
+const PUBLISH_PROPERTIES: str = r#","html":{"description":"The whole document as one self-contained HTML file: CSS and JavaScript inline, images as data: URLs or absolute https addresses. Scripts run in a sandbox without cookies or requests to this site; localStorage works but is forgotten when the page reloads. Leave it out to publish a file from disk instead: the answer is then a one-time upload address, and sending the file there publishes it with the other arguments given here","type":"string","minLength":1,"maxLength":5000000},"title":{"description":"Shown in lists of pages. Defaults to the document's <title>, then to the page's current title","type":"string","maxLength":200},"note":{"description":"What this revision changed, in a short line, like a commit message","type":"string","maxLength":500},"password":{"description":"A password visitors must type to read the page and its revisions, or \"generate\" for the server to make one and return it once. null makes the page public. Leave it out to keep the page as it is; a new page is then public","anyOf":[{"type":"string","minLength":4,"maxLength":200},{"type":"null"}]}"#
+const PASSWORD_PROPERTY: str = r#","password":{"anyOf":[{"type":"string","minLength":4,"maxLength":200},{"type":"null"}],"description":"The new password, \"generate\" for the server to make one and return it once, or null to make the page public"}"#
+const REVISION_PROPERTIES: str = r#","revision":{"description":"Which revision, from list_revisions. Defaults to the latest","type":"integer","minimum":1,"maximum":9007199254740991},"include_html":{"description":"False to get only the details, with the document's sha256 and size. Defaults to true","type":"boolean"}"#
+
+/// Every tool there is.
+fn catalog() -> Vec<Tool> {
+    let slug: str = "[\"slug\"]"
+    [
+        Tool {
+            name: "publish_page",
+            title: "Publish a page",
+            description: "Publishes an HTML document at /p/<slug> and returns its address. If the slug is taken, this adds a new revision of that page; the old ones stay readable. Publishing the same document again adds nothing. $FROM_DISK",
+            properties: "$SLUG_PROPERTY$PUBLISH_PROPERTIES",
+            required: slug.clone(),
+            read_only: false, destructive: false, suggested: true,
+        },
+        Tool {
+            name: "replace_latest_revision",
+            title: "Replace the latest revision",
+            description: "A force push: overwrites the page's latest revision with this document instead of adding a new one. The revision keeps its number and its old document is gone for good. Use it only to take back something that should not have been published, such as private details; for an ordinary change use publish_page. $FROM_DISK",
+            properties: "$SLUG_PROPERTY$PUBLISH_PROPERTIES",
+            required: slug.clone(),
+            read_only: false, destructive: true, suggested: false,
+        },
+        Tool {
+            name: "set_page_password",
+            title: "Set a page's password",
+            description: "Protects a page and all its revisions with a password, changes it, or makes the page public again, without publishing anything. Visitors let in with the old password are asked again.",
+            properties: "$SLUG_PROPERTY$PASSWORD_PROPERTY",
+            required: "[\"slug\",\"password\"]",
+            read_only: false, destructive: false, suggested: true,
+        },
+        Tool {
+            name: "list_pages",
+            title: "List pages",
+            description: "Every published page with its address, title, whether it has a password, and how many revisions it has, the one changed last first.",
+            properties: "",
+            required: "",
+            read_only: true, destructive: false, suggested: true,
+        },
+        Tool {
+            name: "get_page",
+            title: "Read a page",
+            description: "A page's details and HTML: the latest revision, or an earlier one by number. Use it before republishing a page to change it. To check a page against a local file, leave the HTML out and compare the sha256.",
+            properties: "$SLUG_PROPERTY$REVISION_PROPERTIES",
+            required: slug.clone(),
+            read_only: true, destructive: false, suggested: true,
+        },
+        Tool {
+            name: "list_revisions",
+            title: "List a page's revisions",
+            description: "Every revision of a page, newest first: its number, address, title, who published it, when, and its note.",
+            properties: SLUG_PROPERTY,
+            required: slug.clone(),
+            read_only: true, destructive: false, suggested: true,
+        },
+        Tool {
+            name: "delete_page",
+            title: "Delete a page",
+            description: "Removes a page and every revision of it, for good. Its address stops working.",
+            properties: SLUG_PROPERTY,
+            required: slug,
+            read_only: false, destructive: true, suggested: false,
+        },
+    ]
+}
+
+/// Only names of tools that exist are kept, in the catalog's order.
+fn known_tools(names: Vec<str>) -> Vec<str> {
+    [t.name.clone() for t in catalog() if names.contains(t.name)]
+}
+
+/// Why a tool did not do what it was asked, for the agent to read.
+struct Refused { message: str }
+
+/// What JavaScript calls the type of a JSON value, for the messages about a wrong one.
+fn kind_name(v: Option<view std.json.Value>) -> str {
+    let value = v ?? return "undefined"
+    match value.kind() {
+        .Null => "null"
+        .Bool => "boolean"
+        .Number => "number"
+        .Str => "string"
+        .Array => "array"
+        .Object => "object"
+    }
+}
+
+/// The text argument `name`, when it is there and from `min` to `max` characters. Anything wrong is added to `problems`.
+priv fn text_arg(sent: std.json.Value, name: str, min: u64, max: u64, mut problems: Vec<str>) -> Option<str> {
+    let value = sent.get_view(name)
+    let text = value?.as_str() ?? {
+        problems.push("$name: Invalid input: expected string, received ${kind_name(value)}")
+        return .None
+    }
+    let length = std.text.char_count(text)
+    if length < min { problems.push("$name: Too small: expected string to have >=$min characters") }
+    if length > max { problems.push("$name: Too big: expected string to have <=$max characters") }
+    .Some(text)
+}
+
+fn is_slug(s: str) -> bool {
+    if s.is_empty() || s.starts_with("-") || s.ends_with("-") || s.contains("--") { return false }
+    let bytes: [u8] = s
+    for b in bytes {
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+    }
+    true
+}
+
+priv fn slug_arg(sent: std.json.Value, mut problems: Vec<str>) -> str {
+    let too_long: Vec<str> = []
+    let slug = text_arg(sent, "slug", 0, 80, mut too_long)
+    if sent.get_view("slug") is .None { problems.push("slug: Invalid input: expected string, received undefined") }
+    if slug is .Some(s) && !is_slug(s) { problems.push("slug: Invalid string: must match pattern /^[a-z0-9]+(?:-[a-z0-9]+)*$$/") }
+    problems.append_move(move too_long)
+    slug ?? ""
+}
+
+priv fn password_arg(sent: std.json.Value, mut problems: Vec<str>) -> Password {
+    match sent.get_view("password") {
+        .None => .Keep
+        .Some(v) if v.is_null() => .Remove
+        .Some(_) => match text_arg(sent, "password", 4, 200, mut problems) { .Some(p) => .Set(p), .None => .Keep }
+    }
+}
+
+priv fn revision_arg(sent: std.json.Value, mut problems: Vec<str>) -> Option<i64> {
+    let value = sent.get_view("revision")
+    let n = value?.as_f64() ?? {
+        problems.push("revision: Invalid input: expected number, received ${kind_name(value)}")
+        return .None
+    }
+    if n != n.floor() { problems.push("revision: Invalid input: expected int, received number") }
+    else if n > 9007199254740991.0 { problems.push("revision: Too big: expected int to be <=9007199254740991") }
+    else if n < 1.0 { problems.push("revision: Too small: expected number to be >=1") }
+    .Some(n.to_i64())
+}
+
+/// Runs a tool for the agent called `agent` and gives its result as JSON.
+fn run_tool(name: str, sent: std.json.Value, agent: str) -> str
+    needs { sql.Db, Site, Memory, std.sys.Clock, std.sys.Random }
+    fails { Refused, sql.Error, std.os.Errno }
+{
+    let problems: Vec<str> = []
+    if name == "list_pages" { return list_pages()? }
+    let slug = slug_arg(sent, mut problems)
+    match name {
+        "publish_page" | "replace_latest_revision" => {
+            let html = text_arg(sent, "html", 1, MAX_HTML, mut problems)
+            let title = text_arg(sent, "title", 0, 200, mut problems)
+            let note = text_arg(sent, "note", 0, 500, mut problems)
+            let password = password_arg(sent, mut problems)
+            check_arguments(name, problems)?
+            publish_or_ask(Publish { slug, title, note, password, by: agent.clone(), replace: name == "replace_latest_revision" }, html)?
+        }
+        "set_page_password" => {
+            let password = password_arg(sent, mut problems)
+            if sent.get_view("password") is .None { problems.push("password: Invalid input: expected string, received undefined") }
+            check_arguments(name, problems)?
+            let made = make_if_asked(mut password)?
+            let page = set_password(slug, if password is .Set(p) { .Some(p.clone()) } else { .None })? ?? fail no_page(slug)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            put_page(mut w, page, page.title)
+            if made is .Some(p) { w.field_str("password", p) }
+            w.end_object()
+            w.finish()
+        }
+        "get_page" => {
+            let number = revision_arg(sent, mut problems)
+            let with_html = match sent.get_view("include_html") {
+                .None => true
+                .Some(v) => v.as_bool() ?? {
+                    problems.push("include_html: Invalid input: expected boolean, received ${kind_name(.Some(v))}")
+                    true
+                }
+            }
+            check_arguments(name, problems)?
+            get_page(slug, number, with_html)?
+        }
+        "list_revisions" => {
+            check_arguments(name, problems)?
+            list_revisions(slug)?
+        }
+        "delete_page" => {
+            check_arguments(name, problems)?
+            if !remove_page(slug)? { fail no_page(slug) }
+            "{\"deleted\":\"$slug\"}"
+        }
+        _ => fail Refused { message: "Tool $name not found" }
+    }
+}
+
+priv fn check_arguments(tool: str, problems: Vec<str>) fails { Refused } {
+    if !problems.is_empty() { fail Refused { message: "Input validation error: Invalid arguments for tool $tool: ${std.text.join(problems, ", ")}" } }
+}
+
+priv fn no_page(slug: str) -> Refused { Refused { message: "No page at \"$slug\". list_pages shows the slugs." } }
+
+/// A password that is easy to read out and type: four groups of four, without look-alike characters.
+priv fn generated_password() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let letters: str = "abcdefghjkmnpqrstuvwxyz23456789"
+    let out: str = ""
+    for i in 0..16u64 {
+        if i > 0 && i % 4 == 0 { out.push("-") }
+        let at = std.rand.below(31)?
+        out.push(letters[at..at + 1])
+    }
+    out
+}
+
+/// Puts a new password in place of "generate" and gives it back. It is made here, so it comes back to
+/// the agent in this answer and never in a shell's output.
+priv fn make_if_asked(mut password: Password) -> Option<str> needs { std.sys.Random } fails { std.os.Errno } {
+    if !(password is .Set(p) && p == "generate") { return .None }
+    let made = generated_password()?
+    password = .Set(made.clone())
+    .Some(made)
+}
+
+/// How long an upload address works.
+const UPLOAD_TTL: i64 = 15 * 60_000
+
+/// Publishes `html` as asked, or, without it, hands out an upload address that will.
+priv fn publish_or_ask(move p: Publish, html: Option<str>) -> str
+    needs { sql.Db, Site, Memory, std.sys.Clock, std.sys.Random }
+    fails { Refused, sql.Error, std.os.Errno }
+{
+    let made = make_if_asked(mut p.password)?
+    if html is .Some(document) { return publish_document(p, document, made)? }
+    let token = secret(24)?
+    let expires_at = now_ms() + UPLOAD_TTL
+    if !Memory.keep_upload(sha256_hex(token), Upload { publish: move p, expires_at }, now_ms()) {
+        fail Refused { message: "Too many uploads are waiting. Use the addresses already handed out, or wait a few minutes." }
+    }
+    let address = "${Site.url()}/upload/$token"
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("uploadUrl", address)
+    w.field_str("command", "curl -sS --fail-with-body -T <file> $address")
+    w.field_str("expiresAt", iso(expires_at))
+    w.field_str("note", "Send the file with a PUT (the command above, with the file's path). The answer is the published page, as publish_page gives it. The address works once.")
+    if made is .Some(password) { w.field_str("password", password) }
+    w.end_object()
+    w.finish()
+}
+
+fn publish_document(p: Publish, html: str, made: Option<str>) -> str needs { sql.Db, Site, Memory, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let done = publish(p, html)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_page(mut w, done.page, done.revision.title)
+    put_revision(mut w, p.slug, done.revision)
+    w.field_str("revisionsUrl", "${Site.url()}/p/${p.slug}/revisions")
+    put_digest(mut w, html)
+    w.field_bool("unchanged", done.unchanged)
+    if made is .Some(password) { w.field_str("password", password) }
+    w.end_object()
+    w.finish()
+}
+
+fn unknown_upload() -> Answer { Answer { status: 404, body: "{\"error\":\"This upload address is unknown, used or expired. Ask for a new one.\"}" } }
+
+/// Publishes a file sent to an upload address, answering with what publish_page would have.
+fn receive_upload(token: str, file: [u8]) -> Answer needs { sql.Db, Site, Memory, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let upload = Memory.take_upload(sha256_hex(token)) ?? return unknown_upload()
+    if upload.expires_at < now_ms() { return unknown_upload() }
+    if file.len() == 0 || file.len() > MAX_HTML { return Answer { status: 413, body: "{\"error\":\"The file must be between 1 byte and $MAX_HTML bytes.\"}" } }
+    let html = std.text.from_utf8_slice(file) ?? return Answer { status: 400, body: "{\"error\":\"The file is not UTF-8 text.\"}" }
+    Answer { status: 200, body: publish_document(upload.publish, html, .None)? }
+}
+
+priv fn list_pages() -> str needs { sql.Db, Site, Memory } fails { sql.Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("pages")
+    w.begin_array()
+    for page in all_pages()? {
+        w.begin_object()
+        put_page(mut w, page, page.title)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn get_page(slug: str, number: Option<i64>, with_html: bool) -> str needs { sql.Db, Site } fails { Refused, sql.Error } {
+    let page = page_info(slug)? ?? fail no_page(slug)
+    let found = document(slug, number)? ?? fail Refused { message: "\"$slug\" has no revision ${number ?? 0}. It has ${page.revisions}." }
+    let w = std.json.Writer.with_capacity(found.html.len() + 1024)
+    w.begin_object()
+    put_page(mut w, page, found.title)
+    put_revision(mut w, slug, found.revision())
+    put_digest(mut w, found.html)
+    if with_html { w.field_str("html", found.html) }
+    w.end_object()
+    w.finish()
+}
+
+priv fn list_revisions(slug: str) -> str needs { sql.Db, Site } fails { Refused, sql.Error } {
+    let page = page_info(slug)? ?? fail no_page(slug)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_page_start(mut w, page, page.title)
+    w.key("revisions")
+    w.begin_array()
+    for r in revisions_of(slug)? {
+        w.begin_object()
+        w.field_i64("revision", r.number)
+        w.field_str("title", r.title)
+        put_revision_rest(mut w, slug, r)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("updatedAt", iso(page.updated_at))
+    w.end_object()
+    w.finish()
+}
+
+priv fn put_page_start(mut w: std.json.Writer, p: PageInfo, title: str) needs { Site } {
+    w.field_str("slug", p.slug)
+    w.field_str("title", title)
+    w.field_str("url", "${Site.url()}/p/${p.slug}")
+    w.field_bool("protected", p.protected)
+}
+
+priv fn put_page(mut w: std.json.Writer, p: PageInfo, title: str) needs { Site } {
+    put_page_start(mut w, p, title)
+    w.field_i64("revisions", p.revisions)
+    w.field_str("updatedAt", iso(p.updated_at))
+}
+
+priv fn put_revision(mut w: std.json.Writer, slug: str, r: Revision) needs { Site } {
+    w.field_i64("revision", r.number)
+    put_revision_rest(mut w, slug, r)
+}
+
+priv fn put_revision_rest(mut w: std.json.Writer, slug: str, r: Revision) needs { Site } {
+    w.field_str("note", r.note)
+    w.field_str("by", r.by)
+    w.field_str("publishedAt", iso(r.created_at))
+    w.field_str("revisionUrl", "${Site.url()}/p/$slug/${r.number}")
+}
+
+/// What lets an agent check the stored document against its own copy, without reading it back.
+priv fn put_digest(mut w: std.json.Writer, html: str) {
+    w.field_u64("bytes", html.len())
+    w.field_str("sha256", sha256_hex(html))
+}

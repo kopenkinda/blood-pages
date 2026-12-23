@@ -1,0 +1,221 @@
+/// The server: pages for visitors at /p/ (viewer.blood), the owner's API under /api, agents' MCP
+/// endpoint at /mcp with its OAuth and their file uploads at /upload/, and the built owner's app at
+/// everything else. One thread answers everything, so nothing here has to be shared or locked.
+namespace pages
+
+@derive(Copy, Eq)
+enum Route {
+    Health, Login, Pages, Page, Password, Agents, Agent, Connect,
+    OauthResource, OauthServer, OauthRegister, OauthToken,
+    Mcp, Upload, View, App,
+}
+
+const ROUTES: [Route; 16] = [
+    .Health, .Login, .Pages, .Page, .Password, .Agents, .Agent, .Connect,
+    .OauthResource, .OauthServer, .OauthRegister, .OauthToken,
+    .Mcp, .Upload, .View, .App,
+]
+/// The router wants an id of its own for each method and path. The ids of one route share a block of this many.
+const BLOCK: u64 = 256
+
+priv fn route_of(id: u32) -> Option<Route> {
+    let place = id.to_u64() / BLOCK
+    if place < ROUTES.len() { .Some(ROUTES[place]) } else { .None }
+}
+
+/// Registers `path` for a route, with and without a slash at its end.
+priv fn add(mut b: http.RouterBuilder, methods: [http.Method], path: str, route: Route, max_body: u64 = 1_000_000) fails { http.RouteConflict } {
+    let place: u64 = 0
+    while ROUTES[place] != route { place += 1 }
+    for method in methods {
+        for end in ["", "/"] {
+            if end == "/" && (path == "/" || path.contains("*")) { continue }
+            let id = place * BLOCK + b.len()
+            b.add(method, "$path$end", id.to_u32(), http.RoutePolicy { max_body: .Some(max_body) })?
+        }
+    }
+}
+
+/// More than MAX_HTML, since a document inside JSON grows with every escape.
+const MAX_MCP_BODY: u64 = 32_000_000
+/// More than MAX_HTML, so a file a little too big is told so.
+const MAX_UPLOAD_BODY: u64 = 8_000_000
+
+layer Server: http.Exchange needs { sql.Db, Site, Memory, http.Client, App, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        add(mut b, [.Get], "/api/health", .Health)?
+        add(mut b, [.Post], "/api/login", .Login)?
+        add(mut b, [.Get], "/api/pages", .Pages)?
+        add(mut b, [.Get, .Delete], "/api/pages/{slug}", .Page)?
+        add(mut b, [.Put], "/api/pages/{slug}/password", .Password)?
+        add(mut b, [.Get, .Post], "/api/agents", .Agents)?
+        add(mut b, [.Patch, .Delete], "/api/agents/{id}", .Agent)?
+        add(mut b, [.Get, .Post], "/api/agents/connect", .Connect)?
+        add(mut b, [.Get, .Options], "/.well-known/oauth-protected-resource", .OauthResource)?
+        add(mut b, [.Get, .Options], "/.well-known/oauth-protected-resource/mcp", .OauthResource)?
+        add(mut b, [.Get, .Options], "/.well-known/oauth-authorization-server", .OauthServer)?
+        add(mut b, [.Post, .Options], "/oauth/register", .OauthRegister)?
+        add(mut b, [.Post, .Options], "/oauth/token", .OauthToken)?
+        add(mut b, [.Get, .Post, .Put, .Patch, .Delete, .Options], "/mcp", .Mcp, MAX_MCP_BODY)?
+        // curl -T sends a PUT, and --data-binary a POST; both work.
+        add(mut b, [.Put, .Post], "/upload/{token}", .Upload, MAX_UPLOAD_BODY)?
+        add(mut b, [.Get, .Post], "/p", .View)?
+        add(mut b, [.Get, .Post], "/p/*rest", .View)?
+        add(mut b, [.Get], "/", .App)?
+        add(mut b, [.Get], "/*path", .App)?
+    }
+
+    /// Turns away what can be turned away before its body is read.
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let refused = head_refusal(req) catch { e => .Some(failed(req, "$e")) }
+        if refused is .Some(answer) { .Reply(answer) } else { .Proceed }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        answer(meta, req) catch {
+            std.os.Errno { code } => .Reply(failed(req, "system error $code"))
+            e => .Reply(failed(req, "$e"))
+        }
+    }
+
+    /// Only listening streams are sent in pieces.
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        if Memory.next_events(meta.conn_id, now_ms(), mut out) { .Wait } else { .Done }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if route_of(meta.route_id) is .Some(.Mcp) { Memory.stop_listening(meta.conn_id) }
+    }
+}
+
+priv fn failed(req: http.Request, why: str) -> http.Response needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${http.method_name(req.method())} ${std.text.from_utf8_lossy(req.path())} failed: $why")
+    http.Response.empty(500)
+}
+
+priv fn head_refusal(req: http.Request) -> Option<http.Response> needs { sql.Db, Site, Memory, std.sys.Clock } fails { sql.Error } {
+    let route = route_of(req.route_id()) ?? return .None
+    match route {
+        .Pages | .Page | .Password | .Agents | .Agent | .Connect => if is_owner(req) { .None } else { .Some(locked()) }
+        .OauthRegister | .OauthToken => if req.head.content_length > MAX_OAUTH_BODY { .Some(oauth_too_large()) } else { .None }
+        .Mcp => mcp_caller(req)?.err()
+        .Upload => {
+            if req.head.content_length > MAX_HTML { return .Some(json_reply(413, "{\"error\":\"The file must be at most $MAX_HTML bytes.\"}")) }
+            if Memory.has_upload(sha256_hex(req.param(0) ?? "")) { return .None }
+            .Some(upload_reply(unknown_upload()))
+        }
+        _ => .None
+    }
+}
+
+priv fn upload_reply(answer: Answer) -> http.Response {
+    json_reply(answer.status, answer.body).with_header("Cache-Control", "no-store")
+}
+
+priv fn answer(meta: http.RequestMeta, req: http.Request) -> http.Outcome
+    needs { sql.Db, Site, Memory, http.Client, App, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { sql.Error, std.os.Errno }
+{
+    let method = req.method()
+    let route = route_of(req.route_id()) ?? {
+        // The router takes no path with ".." in it. Such a path still leads somewhere.
+        let raw = std.text.from_utf8_lossy(req.path())
+        if raw.starts_with("/p/") && method is .Get | .Head | .Post { return .Reply(view_page(req, raw[3..])?) }
+        if method is .Get | .Head { return .Reply(app_reply(req)) }
+        return .Reply(http.Response.empty(404))
+    }
+    if method is .Options && !(route is .Mcp) { return .Reply(oauth_preflight()) }
+    if route is .Mcp {
+        return match mcp_caller(req)? {
+            .Ok(agent) => answer_mcp(meta, req, agent)
+            .Err(refused) => .Reply(refused)
+        }
+    }
+    let named = percent_decoded(req.param(0) ?? "")
+    .Reply(match route {
+        .Health => http.Response.text(200, "ok")
+        .Login => login(req)
+        .Pages => api_pages()?
+        .Page => if method is .Delete { api_remove_page(named)? } else { api_page(named)? }
+        .Password => api_password(req, named)?
+        .Agents => if method is .Post { api_mint(req)? } else { api_agents()? }
+        .Agent => if method is .Delete { api_remove_agent(named)? } else { api_change_agent(req, named)? }
+        .Connect => if method is .Post { api_decide(req)? } else { api_connect(req)? }
+        .OauthResource => oauth_resource()
+        .OauthServer => oauth_server()
+        .OauthRegister => oauth_register(req)?
+        .OauthToken => oauth_token(req)?
+        .Upload => upload_reply(receive_upload(req.param(0) ?? "", req.body_bytes())?)
+        .View => view_page(req, req.param(0) ?? "")?
+        .App | .Mcp => app_reply(req)
+    })
+}
+
+/// Looks for the signal that a new version is taking over. Apps that listen are told in the turn after
+/// it, and the server stops in the next, so they reconnect at once.
+layer StopOnSignal(signals: std.sys.SignalWatcher): http.Ticker needs { std.sys.Signals, Memory } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if Memory.is_ending() { return .Stop }
+        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { Memory.end_listening() }
+        .Continue
+    }
+}
+
+struct Misconfigured { message: str }
+
+priv fn setting(name: str, otherwise: str) -> str needs { std.sys.Env } {
+    let given = std.sys.Env.var(name) ?? ""
+    if given.is_empty() { otherwise.clone() } else { given }
+}
+
+priv fn run() needs { std.sys.Host, http.Client }
+    fails { Misconfigured, sql.Error, std.os.Errno, std.sys.IoError }
+{
+    let url = setting("PUBLIC_URL", "http://localhost:5183")
+    if url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    let key = setting("ACCESS_KEY", "")
+    // Open on the internet would mean anyone could change passwords, read protected pages and approve their own agent.
+    if key.is_empty() && url.starts_with("https://") { fail Misconfigured { message: "ACCESS_KEY must be set when PUBLIC_URL is https" } }
+    let port = std.num.parse_u64(setting("PORT", "8793")) ?? 0
+    if port == 0 || port > 65_535 { fail Misconfigured { message: "PORT must be a port number" } }
+    let path = setting("DATABASE_PATH", "data/pages.db")
+
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    provide { sql.sqlite.Open(path, .{}), Site.Of(url, key), App.In(setting("STATIC_DIR", "../dist")) } {
+        prepare_db()?
+        prepare_cookie_secret()?
+        let changed_at = note_tools()?
+        std.sys.Stdio.eprintln("pages is on port $port, for $url")
+        provide { Memory.Live(changed_at), http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            provide { StopOnSignal(signals), Server } { listen_on(port.to_u16())? }
+        }
+    }
+}
+
+priv fn listen_on(port: u16) needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Misconfigured } {
+    // A slow phone or uplink may take minutes over a page of MAX_HTML.
+    let limits = http.Config { idle_ms: 300_000, read_progress_ms: 30_000, write_ms: 300_000 }
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port, config: limits, tick_ms: .Some(100) })?
+    defer handle.release()
+    server.run() catch {
+        std.sys.IoError { path, kind } => fail Misconfigured { message: "$kind $path" }
+        e => fail Misconfigured { message: "$e" }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let problem = try {
+            run()?
+            return 0
+        } catch {
+            Misconfigured { message } => message.clone()
+            std.sys.IoError { path, kind } => "$kind $path"
+            std.os.Errno { code } => "system error $code"
+            e => "the database: $e"
+        }
+        std.sys.Stdio.eprintln("pages stopped: $problem")
+        1
+    }
+}

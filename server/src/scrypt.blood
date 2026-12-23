@@ -1,0 +1,85 @@
+/// scrypt (RFC 7914) with Node's defaults, N 16384, r 8, p 1, and a 32-byte key: what every stored
+/// page password was hashed with. Blood 0.0.20 has no scrypt. The next release does
+/// (`std.crypto.scrypt`), and this file can go then.
+namespace pages
+
+const SCRYPT_N: u64 = 16_384
+/// One block is 128 * r bytes, here as 32-bit words.
+const SCRYPT_WORDS: u64 = 256
+
+fn scrypt(password: str, salt: [u8]) -> [u8; 32] {
+    // PBKDF2 with one iteration is one HMAC for each 32 bytes of output.
+    let x: Vec<u32> = Vec.with_capacity(SCRYPT_WORDS)
+    for i in 1..=32u32 {
+        let part = std.crypto.hmac_sha256(password, numbered(salt, i))
+        for w in 0..8u64 { x.push(std.bytes.load_u32_le(part, w * 4)) }
+    }
+    let y: Vec<u32> = Vec.filled(SCRYPT_WORDS, 0u32)
+    let seen: Vec<u32> = Vec.with_capacity(SCRYPT_N * SCRYPT_WORDS)
+    for _ in 0..SCRYPT_N / 2 {
+        seen.append_copy(x)
+        mix_block(x, mut y)
+        seen.append_copy(y)
+        mix_block(y, mut x)
+    }
+    for _ in 0..SCRYPT_N / 2 {
+        xor_seen(mut x, seen)
+        mix_block(x, mut y)
+        xor_seen(mut y, seen)
+        mix_block(y, mut x)
+    }
+    let mixed = std.bytes.Bytes.with_capacity(SCRYPT_WORDS * 4)
+    for w in x { mixed.push_u32_le(w) }
+    std.crypto.hmac_sha256(password, numbered(mixed, 1))
+}
+
+/// `data` followed by `i` in four bytes, highest first.
+priv fn numbered(data: [u8], i: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(data.len() + 4)
+    out.push_bytes(data)
+    out.push_u32_be(i)
+    out
+}
+
+/// Mixes in the earlier block that `x` itself points to.
+priv fn xor_seen(mut x: [u32], seen: [u32]) {
+    let from = (x[SCRYPT_WORDS - 16].to_u64() % SCRYPT_N) * SCRYPT_WORDS
+    let block = seen[from..from + SCRYPT_WORDS]
+    for i in 0..SCRYPT_WORDS { x[i] = x[i] ^ block[i] }
+}
+
+/// scryptBlockMix: Salsa20/8 over each 64 bytes chained to the one before, the even ones first.
+priv fn mix_block(from: [u32], mut to: [u32]) {
+    let b: [u32; 16] = [0u32; 16]
+    for i in 0..16u64 { b[i] = from[SCRYPT_WORDS - 16 + i] }
+    for n in 0..16u64 {
+        for i in 0..16u64 { b[i] = b[i] ^ from[n * 16 + i] }
+        salsa(mut b)
+        let at = (n / 2 + (n % 2) * 8) * 16
+        for i in 0..16u64 { to[at + i] = b[i] }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn quarter(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    x[b] = x[b] ^ (x[a] + x[d]).rotate_left(7)
+    x[c] = x[c] ^ (x[b] + x[a]).rotate_left(9)
+    x[d] = x[d] ^ (x[c] + x[b]).rotate_left(13)
+    x[a] = x[a] ^ (x[d] + x[c]).rotate_left(18)
+}
+
+@overflow(wrap)
+priv fn salsa(mut b: [u32; 16]) {
+    let x: [u32; 16] = b
+    for _ in 0..4u64 {
+        quarter(mut x, 0, 4, 8, 12)
+        quarter(mut x, 5, 9, 13, 1)
+        quarter(mut x, 10, 14, 2, 6)
+        quarter(mut x, 15, 3, 7, 11)
+        quarter(mut x, 0, 1, 2, 3)
+        quarter(mut x, 5, 6, 7, 4)
+        quarter(mut x, 10, 11, 8, 9)
+        quarter(mut x, 15, 12, 13, 14)
+    }
+    for i in 0..16u64 { b[i] = b[i] + x[i] }
+}

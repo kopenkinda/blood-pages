@@ -1,0 +1,11 @@
+namespace pages
+
+test "a range is cut to the file, and one that makes no sense gets the whole of it" {
+    assert range_of("bytes=0-4", 18) == .Part { from: 0, to: 5 }
+    assert range_of("bytes=-4", 18) == .Part { from: 14, to: 18 }
+    assert range_of("bytes=3-900", 18) == .Part { from: 3, to: 18 }
+    assert range_of("bytes=99999999999999999999999-", 18) == .Outside
+    assert range_of("bytes=5-2", 18) == .Outside
+    assert range_of("bytes=0-", 0) == .Outside
+    for odd in ["", "bytes=", "bytes=-", "bytes=a-b", "bytes=0-1,3-4", "é"] { assert range_of(odd, 18) == .Whole }
+}

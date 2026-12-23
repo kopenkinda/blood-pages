@@ -1,0 +1,156 @@
+/// What the server only remembers while it runs: things that live a few minutes, and who is listening.
+/// A restart forgets them, and whoever held one asks again.
+namespace pages
+
+/// A code between the consent screen and the app's token request.
+struct Code { agent_id: str, client_id: str, redirect_uri: str, challenge: str, expires_at: i64 }
+
+/// An upload address handed out and not used yet, with what to publish the file as.
+struct Upload { publish: Publish, expires_at: i64 }
+
+/// An agent's app as it registered (dynamic client registration) or described itself (a client ID metadata document).
+struct Client { id: str, name: str, redirect_uris: Vec<str> }
+
+struct Described { client: Client, at: i64 }
+
+@derive(Copy)
+struct WrongPasswords { count: u64, since: i64 }
+
+/// An app that listens for changes, with the events that say its tools changed and that this is over.
+struct Listener {
+    conn: http.ConnId,
+    changed: str,
+    over: str,
+    /// What it is still to be sent, and when it last was sent anything.
+    waiting: str,
+    sent_at: i64,
+}
+
+struct Remembered {
+    codes: Map<str, Code>,
+    uploads: Map<str, Upload>,
+    described: Map<str, Described>,
+    wrong: Map<str, WrongPasswords>,
+    listeners: Vec<Listener>,
+    /// Set once a new version takes over: every stream ends when it has been told.
+    ending: bool,
+    page_list: Option<Vec<PageInfo>>,
+}
+
+priv fn nothing_yet() -> Remembered { Remembered { codes: [], uploads: [], described: [], wrong: [], listeners: [], ending: false, page_list: .None } }
+
+pub service Memory {
+    /// Codes and uploads are kept by the hash of their token, so the token itself is nowhere.
+    fn keep_code(key: str, move code: Code)
+    /// A code works once, whatever happens next.
+    fn take_code(key: str) -> Option<Code>
+
+    /// False when too many wait already.
+    fn keep_upload(key: str, move upload: Upload, now: i64) -> bool
+    fn has_upload(key: str) -> bool
+    /// An address works once, whatever happens next.
+    fn take_upload(key: str) -> Option<Upload>
+
+    fn describe(url: str, move described: Described)
+    fn description(url: str) -> Option<Described>
+
+    /// Whether this page takes no more passwords for now.
+    fn is_locked(slug: str, now: i64) -> bool
+    fn wrong_password(slug: str, now: i64)
+
+    fn listen(move listener: Listener)
+    fn listener_count() -> u64
+    /// Tells every listening app to fetch its tools again.
+    fn tools_changed()
+    /// Ends every stream, so apps reconnect to the server that takes this one's place.
+    fn end_listening()
+    fn is_ending() -> bool
+    /// Moves what `conn` is still to be sent into `out`. Whether its stream goes on.
+    fn next_events(conn: http.ConnId, now: i64, mut out: std.bytes.Bytes) -> bool
+    fn stop_listening(conn: http.ConnId)
+    /// The list of pages as it was last read, or `.None` once something changed it.
+    fn page_list() -> Option<Vec<PageInfo>>
+    fn keep_page_list(pages: Option<Vec<PageInfo>>)
+    /// When a deploy changed the tools, or 0.
+    fn tools_changed_at() -> i64
+}
+
+/// How many upload addresses may wait at once.
+const UPLOADS: u64 = 100
+/// Wrong passwords a page takes in ten minutes before it stops checking. Per page, so guessing is slow wherever it comes from.
+const ATTEMPTS: u64 = 20
+const KEEPALIVE: i64 = 15_000
+const ATTEMPTS_WINDOW: i64 = 10 * 60_000
+
+pub layer Memory.Live(tools_changed_at: i64): Memory {
+    let all: std.sync.Mutex<Remembered> = std.sync.Mutex.new(nothing_yet())
+
+    fn keep_code(key: str, move code: Code) { all.with { mut m => m.codes.insert(key.clone(), move code) } }
+    fn take_code(key: str) -> Option<Code> { all.with { mut m => m.codes.remove(key) } }
+
+    fn keep_upload(key: str, move upload: Upload, now: i64) -> bool {
+        all.with { mut m =>
+            m.uploads.retain { _, u => u.expires_at >= now }
+            let room = m.uploads.len() < UPLOADS
+            if room { m.uploads.insert(key.clone(), move upload) }
+            room
+        }
+    }
+    fn has_upload(key: str) -> bool { all.with { mut m => m.uploads.contains(key) } }
+    fn take_upload(key: str) -> Option<Upload> { all.with { mut m => m.uploads.remove(key) } }
+
+    fn describe(url: str, move described: Described) { all.with { mut m => m.described.insert(url.clone(), move described) } }
+    fn description(url: str) -> Option<Described> { all.with { mut m => m.described.get_cloned(url) } }
+
+    fn is_locked(slug: str, now: i64) -> bool {
+        all.with { mut m =>
+            match m.wrong.get_cloned(slug) {
+                .Some(w) => now - w.since < ATTEMPTS_WINDOW && w.count >= ATTEMPTS
+                .None => false
+            }
+        }
+    }
+    fn wrong_password(slug: str, now: i64) {
+        all.with { mut m =>
+            let before = m.wrong.get_cloned(slug) ?? WrongPasswords { count: 0, since: now }
+            let recent = if now - before.since < ATTEMPTS_WINDOW { before } else { WrongPasswords { count: 0, since: now } }
+            m.wrong.insert(slug.clone(), WrongPasswords { count: recent.count + 1, since: recent.since })
+        }
+    }
+
+    fn listen(move listener: Listener) { all.with { mut m => m.listeners.push(listener.clone()) } }
+    fn listener_count() -> u64 { all.with { mut m => m.listeners.len() } }
+    fn tools_changed() {
+        all.with { mut m =>
+            for l in mut m.listeners { l.waiting.push(l.changed.clone()) }
+        }
+    }
+    fn end_listening() {
+        all.with { mut m =>
+            for l in mut m.listeners { l.waiting.push(l.over.clone()) }
+            m.ending = true
+        }
+    }
+    fn is_ending() -> bool { all.with { mut m => m.ending } }
+    fn next_events(conn: http.ConnId, now: i64, mut out: std.bytes.Bytes) -> bool {
+        all.with { mut m =>
+            let goes_on = false
+            for l in mut m.listeners {
+                if l.conn != conn { continue }
+                // Keeps a proxy from closing a quiet stream.
+                if l.waiting.is_empty() && now - l.sent_at >= KEEPALIVE { l.waiting.push(": keepalive\n\n") }
+                if !l.waiting.is_empty() {
+                    out.push_str(l.waiting)
+                    l.waiting = ""
+                    l.sent_at = now
+                }
+                goes_on = !m.ending
+            }
+            goes_on
+        }
+    }
+    fn page_list() -> Option<Vec<PageInfo>> { all.with { mut m => m.page_list.clone() } }
+    fn keep_page_list(pages: Option<Vec<PageInfo>>) { all.with { mut m => m.page_list = pages.clone() } }
+    fn stop_listening(conn: http.ConnId) { all.with { mut m => m.listeners.retain { l => l.conn != conn } } }
+    fn tools_changed_at() -> i64 { tools_changed_at }
+}

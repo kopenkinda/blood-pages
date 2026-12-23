@@ -1,0 +1,179 @@
+/// The built owner's app, so there is one address and one cookie. Its files are read once, at the
+/// start: they are few and small, and change only with a deploy. Vite serves the app in development.
+namespace pages
+
+struct AppFile {
+    content_type: str,
+    etag: str,
+    modified: std.time.Timestamp,
+    content: Vec<u8>,
+}
+
+pub service App {
+    /// Answers with the file at `path`, such as "/assets/index.js", or `.None` when there is none.
+    fn reply(path: str, req: http.Request) -> Option<http.Response>
+    fn has_folder(path: str) -> bool
+}
+
+/// Serves what is in `folder`. A folder that is missing serves nothing.
+pub layer App.In(folder: str): App needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Map<str, AppFile> = read_folder(folder)?
+
+    fn reply(path: str, req: http.Request) -> Option<http.Response> {
+        let file = files.get_view(path)?
+        // Vite puts a hash of the content in the names under /assets, so those never change.
+        .Some(file_reply(file, if path.starts_with("/assets/") { "public, max-age=31536000, immutable" } else { "no-cache" }, req))
+    }
+    fn has_folder(path: str) -> bool {
+        for name in files.keys_view() {
+            if name.starts_with("$path/") { return true }
+        }
+        false
+    }
+}
+
+priv fn read_folder(folder: str) -> Map<str, AppFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Map<str, AppFile> = []
+    let folders: Vec<str> = if std.sys.Fs.exists(folder)? { [""] } else { [] }
+    while (try folders.pop()).ok() is .Some(inside) {
+        for entry in std.sys.Fs.list("$folder$inside")? {
+            let path = "$inside/${entry.name}"
+            if entry.kind is .Dir {
+                folders.push(path)
+            } else {
+                let modified = std.sys.Fs.stat("$folder$path")?.modified
+                let content = std.sys.Fs.read("$folder$path")?
+                let etag = "\"${hex(content.len())}-${hex((modified.ns / 1_000_000).to_u64())}\""
+                files.insert(path.clone(), AppFile { content_type: content_type_of(path), etag, modified, content })
+            }
+        }
+    }
+    files
+}
+
+priv fn hex(n: u64) -> str {
+    let digits: Vec<u8> = []
+    let left = n
+    loop {
+        digits.push(std.enc.hex_digit_lower(left % 16))
+        left = left / 16
+        if left == 0 { break }
+    }
+    digits.reverse()
+    std.text.from_utf8_lossy(digits)
+}
+
+priv fn content_type_of(path: str) -> str {
+    let known = std.mime.from_path(path) ?? "application/octet-stream"
+    if known.starts_with("text/") { "$known; charset=utf-8" } else { known }
+}
+
+/// Answers any address nothing else does. One that names no file is one of the app's own screens, so
+/// a browser asking for a document gets the app.
+fn app_reply(req: http.Request) -> http.Response needs { App } {
+    let raw = std.text.from_utf8_lossy(req.path())
+    let asked = percent_decoded(raw)
+    let name = plain_path(asked) ?? return http.Response.empty(404)
+    let path: str = if name == "/" { "/index.html" } else if asked.ends_with("/") { "$name/" } else { name.clone() }
+    if App.reply(path, req) is .Some(found) { return found.clone() }
+    if App.has_folder(name) {
+        if name != path { return http.Response.empty(404) }
+        let query = std.text.from_utf8_lossy(req.query())
+        let rest = if query.is_empty() { "" } else { "?$query" }
+        return http.Response.empty(301).with_header("Location", "$raw/$rest")
+    }
+    let last: view str = name[name.rfind("/") ?? 0..]
+    let is_screen = !last.contains(".") && !name.starts_with("/assets/") && std.text.ascii_lower_str(req.header("accept") ?? "").contains("text/html")
+    let screen: Option<http.Response> = if is_screen { App.reply("/index.html", req) } else { .None }
+    screen ?? http.Response.empty(404)
+}
+
+/// `path` without empty, "." and ".." steps, or `.None` when it climbs out of the app or its /assets.
+priv fn plain_path(path: str) -> Option<str> {
+    let steps: Vec<str> = []
+    for step in path.split("/") {
+        if step.is_empty() || step == "." { continue }
+        if step != ".." { steps.push(step.clone()) } else if steps.is_empty() { return .None } else { steps.truncate(steps.len() - 1) }
+    }
+    let plain = "/${std.text.join(steps, "/")}"
+    if path.starts_with("/assets/") && !"$plain/".starts_with("/assets/") { .None } else { .Some(plain) }
+}
+
+/// Answers with a file, the part of it that was asked for, or word that the browser's copy still holds (RFC 9110, 13 and 14).
+priv fn file_reply(file: AppFile, cache: str, req: http.Request) -> http.Response {
+    let modified: str = std.time.format_civil(std.time.utc(file.modified), "%a, %d %b %Y %H:%M:%S GMT")
+    let known = "Cache-Control: $cache\r\nETag: ${file.etag}\r\nLast-Modified: $modified\r\n"
+    if is_refused(file, req) { return http.Response.empty(412) }
+    if is_unchanged(file, req) { return http.Response { status: 304, content_type: "", headers: known, body: .Empty } }
+
+    let headers = "${known}Accept-Ranges: bytes\r\n"
+    let size = file.content.len()
+    let same = match req.header("if-range") { .Some(tag) => tag == file.etag, .None => true }
+    let part = if req.method() is .Get && same { range_of(req.header("range") ?? "", size) } else { Range.Whole }
+    match part {
+        .Whole => http.Response { status: 200, content_type: file.content_type.clone(), headers, body: .Bytes(file.content.clone()) }
+        .Outside => http.Response.empty(416).with_header("Content-Range", "bytes */$size")
+        .Part { from, to } => http.Response {
+            status: 206,
+            content_type: file.content_type.clone(),
+            headers: "${headers}Content-Range: bytes $from-${to - 1}/$size\r\n",
+            body: .Bytes(file.content.view_of()[from..to].to_vec()),
+        }
+    }
+}
+
+/// Whether the file is not the one the request insists on.
+priv fn is_refused(file: AppFile, req: http.Request) -> bool {
+    if req.header("if-match") is .Some(tags) { return !names_tag(tags, file.etag, false) }
+    changed_since(file, req.header("if-unmodified-since")) == .Some(true)
+}
+
+/// Whether the copy the browser has is still right.
+priv fn is_unchanged(file: AppFile, req: http.Request) -> bool {
+    if req.header("if-none-match") is .Some(tags) { return names_tag(tags, file.etag, true) }
+    changed_since(file, req.header("if-modified-since")) == .Some(false)
+}
+
+/// `.None` when there is no date, or one that makes no sense. HTTP dates have whole seconds.
+priv fn changed_since(file: AppFile, date: Option<str>) -> Option<bool> {
+    let since = http.parse_date(date?)?
+    .Some(file.modified.ns / 1_000_000_000 > since.ns / 1_000_000_000)
+}
+
+/// Whether a list of entity tags has this one. A weak tag ("W/") counts only when `weak` allows it.
+priv fn names_tag(tags: str, etag: str, weak: bool) -> bool {
+    if trimmed(tags) == "*" { return true }
+    for tag in tags.split(",") {
+        let given = trimmed(tag)
+        if given == etag || (weak && given == "W/$etag") { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+enum Range { Whole, Outside, Part { from: u64, to: u64 } }
+
+/// The part a `Range` header asks for, up to but without `to`. Anything but one plain range gets the whole file.
+fn range_of(header: str, size: u64) -> Range {
+    let bytes: [u8] = header
+    if header.len() < 6 || !std.bytes.eq_ignore_ascii_case(bytes, 0, 6, "bytes=") { return .Whole }
+    let asked: str = header[6..].clone()
+    let ends = asked.split("-")
+    if ends.len() != 2 || header.contains(",") { return .Whole }
+    let first = trimmed(ends[0])
+    let last = trimmed(ends[1])
+    if first.is_empty() {
+        let count = digits(last) ?? return .Whole
+        return if count == 0 || size == 0 { .Outside } else { .Part { from: size.saturating_sub(count), to: size } }
+    }
+    let from = digits(first) ?? return .Whole
+    let to = if last.is_empty() { std.num.max(size, from) } else { std.num.min(digits(last) ?? return .Whole, std.u64.MAX - 1) + 1 }
+    if from >= to || from >= size { .Outside } else { .Part { from, to: std.num.min(to, size) } }
+}
+
+/// A number written only in digits; one too long to hold is the largest.
+priv fn digits(s: str) -> Option<u64> {
+    let bytes: [u8] = s
+    for b in bytes { if b < '0' || b > '9' { return .None } }
+    if s.is_empty() { .None } else { .Some(std.num.parse_u64(s) ?? std.u64.MAX) }
+}

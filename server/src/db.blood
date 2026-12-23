@@ -1,0 +1,30 @@
+/// The one SQLite file every part of pages keeps its tables in. The tables are the ones the Node
+/// server made, so its database opens unchanged.
+namespace pages
+
+const SCHEMA: str = """
+    CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS page (slug TEXT PRIMARY KEY, passwordHash TEXT, createdAt INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS revision (slug TEXT NOT NULL, number INTEGER NOT NULL, title TEXT NOT NULL, note TEXT NOT NULL, by TEXT NOT NULL,
+      html TEXT NOT NULL, createdAt INTEGER NOT NULL, PRIMARY KEY (slug, number));
+    CREATE TABLE IF NOT EXISTS oauth_client (id TEXT PRIMARY KEY, name TEXT NOT NULL, redirectUris TEXT NOT NULL, createdAt INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent (id TEXT PRIMARY KEY, name TEXT NOT NULL, clientId TEXT UNIQUE, host TEXT, tools TEXT NOT NULL, createdAt INTEGER NOT NULL, lastUsedAt INTEGER);
+    CREATE TABLE IF NOT EXISTS agent_token (hash TEXT PRIMARY KEY, agentId TEXT NOT NULL, kind TEXT NOT NULL, expiresAt INTEGER);
+    """
+
+/// Makes the tables that are missing, and has every commit reach the disk before it is answered.
+fn prepare_db() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    sql.exec_script(SCHEMA)?
+}
+
+/// Small JSON texts by key, for what is one of a kind: "cookieSecret" signs page cookies, and
+/// "mcp:tools" is the fingerprint of the tools the last run offered.
+fn kv_get(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let stored = sql"SELECT value FROM kv WHERE key = $key".scalar_opt<str>()? ?? return .None
+    (try std.json.decode<str>(stored)).ok()
+}
+
+fn kv_put(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR REPLACE INTO kv (key, value) VALUES ($key, ${std.json.encode(value)})".exec()?
+}

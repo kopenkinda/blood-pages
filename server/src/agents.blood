@@ -1,0 +1,321 @@
+/// Who may reach the MCP server, and with what. The site is its own OAuth server for one owner: an
+/// agent's app registers itself (or points at a document describing itself), sends the browser to
+/// /connect, the user unlocks and picks the tools, and the app trades the code for tokens.
+///
+/// What an agent may do is a list of tool names on its row, read on every request. Tokens only say
+/// which agent is calling, so changing its tools or disconnecting it works on the next request,
+/// without the app signing in again. Tokens are random and stored as hashes.
+namespace pages
+
+const ACCESS_TTL: i64 = 3_600_000
+/// A refresh token unused this long is dropped, so an app that went away does not stay connected forever.
+const REFRESH_TTL: i64 = 90 * 86_400_000
+/// A refresh token still works this long after it was used, for an app that refreshes twice at once.
+const REFRESH_GRACE: i64 = 30_000
+const CODE_TTL: i64 = 10 * 60_000
+/// An app that registered and was never approved is forgotten after this.
+const PENDING_TTL: i64 = 3_600_000
+/// A document describing an app is fetched once in this time at most.
+const DESCRIPTION_TTL: i64 = 3_600_000
+const USED_EVERY: i64 = 30_000
+
+/// Something that reaches the MCP server: an app that connected through OAuth ("oauth"), or a token
+/// made by hand for a script ("token"). `tools` are the names it may use; anything else it cannot see or call.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Agent {
+    pub id: str,
+    pub name: str,
+    pub kind: str,
+    /// For an OAuth agent, the host it sends the browser back to, such as "claude.ai".
+    pub host: Option<str>,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub tools: Vec<str>,
+}
+
+@derive(sql.Row)
+struct AgentRow {
+    id: str,
+    name: str,
+    @sql.Row(column: "clientId") client_id: Option<str>,
+    host: Option<str>,
+    tools: str,
+    @sql.Row(column: "createdAt") created_at: i64,
+    @sql.Row(column: "lastUsedAt") last_used_at: Option<i64>,
+}
+
+fn names(json: str) -> Vec<str> { std.json.decode<Vec<str>>(json) ?? [] }
+
+fn AgentRow.shown(row: AgentRow) -> Agent {
+    Agent {
+        id: row.id.clone(),
+        name: row.name.clone(),
+        kind: if row.client_id is .Some(_) { "oauth" } else { "token" },
+        host: row.host.clone(),
+        created_at: row.created_at,
+        last_used_at: row.last_used_at,
+        tools: names(row.tools),
+    }
+}
+
+/// What arrived at /connect from the agent's app: the OAuth authorization request.
+@derive(std.Json)
+struct ConnectParams {
+    client_id: str,
+    redirect_uri: str,
+    response_type: str,
+    code_challenge: str,
+    code_challenge_method: Option<str>,
+    state: Option<str>,
+}
+
+/// The OAuth request on the consent screen cannot go on: an unknown app, or an address it did not
+/// register. Not sent back to the app, since the address may not be its own.
+struct Rejected { message: str }
+
+/// What an OAuth endpoint answers: the status and the JSON body (RFC 6749 section 5).
+struct Answer { status: u16, body: str }
+
+fn oauth_error(status: u16, error: str, description: str) -> Answer {
+    Answer { status, body: "{\"error\":${std.json.encode(error)},\"error_description\":${std.json.encode(description)}}" }
+}
+
+fn all_agents() -> Vec<Agent> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, name, clientId, host, tools, createdAt, lastUsedAt FROM agent ORDER BY createdAt".query_as<AgentRow>()?
+    [row.shown() for row in rows]
+}
+
+fn agent_row(id: str) -> Option<AgentRow> needs { sql.Db } fails { sql.Error } { one_agent(sql"id = $id")? }
+
+fn agent_of_client(client_id: str) -> Option<AgentRow> needs { sql.Db } fails { sql.Error } { one_agent(sql"clientId = $client_id")? }
+
+priv fn one_agent(which: sql.Query) -> Option<AgentRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, clientId, host, tools, createdAt, lastUsedAt FROM agent WHERE $which".query_opt<AgentRow>()?
+}
+
+priv fn put_agent(a: AgentRow) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR REPLACE INTO agent (id, name, clientId, host, tools, createdAt, lastUsedAt) VALUES (${a.id}, ${a.name}, ${a.client_id}, ${a.host}, ${a.tools}, ${a.created_at}, ${a.last_used_at})".exec()?
+}
+
+priv fn put_token(token: str, agent_id: str, kind: str, expires_at: Option<i64>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO agent_token (hash, agentId, kind, expiresAt) VALUES (${sha256_hex(token)}, $agent_id, $kind, $expires_at)".exec()?
+}
+
+/// A token agent: for a script or an app without OAuth. The token is returned this once.
+fn mint(name: str, tools: Vec<str>) -> (Agent, str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let given = cut(trimmed(name), 100)
+    let row = AgentRow {
+        id: std.Uuid.v4()?.text(),
+        name: if given.is_empty() { "Script" } else { given },
+        client_id: .None,
+        host: .None,
+        tools: std.json.encode(tools),
+        created_at: now_ms(),
+        last_used_at: .None,
+    }
+    let token = "pages_${secret(32)?}"
+    put_agent(row)?
+    put_token(token, row.id, "static", .None)?
+    (row.shown(), token)
+}
+
+/// `.None` when there is no such agent.
+fn change_agent(id: str, name: Option<str>, tools: Option<Vec<str>>) -> Option<Agent> needs { sql.Db } fails { sql.Error } {
+    let row = agent_row(id)? ?? return .None
+    let given = cut(trimmed(name ?? ""), 100)
+    if !given.is_empty() { row.name = given }
+    if tools is .Some(t) { row.tools = std.json.encode(t) }
+    put_agent(row)?
+    .Some(row.shown())
+}
+
+/// Disconnects it at once: every token it holds stops working.
+fn remove_agent(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM agent_token WHERE agentId = $id".exec()?
+    let _ = sql"DELETE FROM agent WHERE id = $id".exec()?
+}
+
+@derive(sql.Row)
+struct TokenRow {
+    @sql.Row(column: "agentId") agent_id: str,
+    kind: str,
+    @sql.Row(column: "expiresAt") expires_at: Option<i64>,
+}
+
+priv fn token_row(token: str) -> Option<TokenRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT agentId, kind, expiresAt FROM agent_token WHERE hash = ${sha256_hex(token)}".query_opt<TokenRow>()?
+}
+
+/// The agent holding this bearer token, or `.None` for a token that is unknown, expired or disconnected.
+fn authenticate(token: str) -> Option<Agent> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    let found = token_row(token)? ?? return .None
+    if found.kind == "refresh" || (found.expires_at ?? now) < now { return .None }
+    let row = agent_row(found.agent_id)? ?? return .None
+    // The app shows minutes, and every write waits for the disk, so a busy agent is noted twice a minute at most.
+    if now - (row.last_used_at ?? 0) > USED_EVERY {
+        let _ = sql"UPDATE agent SET lastUsedAt = $now WHERE id = ${row.id}".exec()?
+    }
+    .Some(row.shown())
+}
+
+/// Dynamic client registration (RFC 7591): the body the app sent, and what to answer.
+fn register(body: Option<std.json.Value>) -> Answer needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let refused = oauth_error(400, "invalid_redirect_uri", "redirect_uris must list up to 10 addresses")
+    let sent = body ?? return refused
+    let uris = redirect_uris_of(sent) ?? return refused
+    if uris.is_empty() || uris.len() > 10 { return refused }
+    let now = now_ms()
+    // Registering needs no sign-in, so an app never approved is forgotten after an hour, and past a
+    // hundred waiting the oldest goes: a flood of registrations cannot lock a real app out.
+    let _ = sql"DELETE FROM oauth_client WHERE createdAt < ${now - PENDING_TTL} AND id NOT IN (SELECT clientId FROM agent WHERE clientId IS NOT NULL)".exec()?
+    let _ = sql"DELETE FROM oauth_client WHERE id IN (SELECT id FROM oauth_client WHERE id NOT IN (SELECT clientId FROM agent WHERE clientId IS NOT NULL) ORDER BY createdAt DESC LIMIT -1 OFFSET 99)".exec()?
+    let name = client_name_of(sent, uris[0])
+    if name.is_empty() { name = "An agent" }
+    let id = std.Uuid.v4()?.text()
+    let listed = std.json.encode(uris)
+    let _ = sql"INSERT INTO oauth_client (id, name, redirectUris, createdAt) VALUES ($id, $name, $listed, $now)".exec()?
+    Answer { status: 201, body: "{\"client_id\":\"$id\",\"client_id_issued_at\":${now / 1000},\"client_name\":${std.json.encode(name)},\"redirect_uris\":$listed,\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"]}" }
+}
+
+/// The addresses an app lists, when every one is safe.
+priv fn redirect_uris_of(sent: std.json.Value) -> Option<Vec<str>> {
+    let list = sent.get_view("redirect_uris")?
+    if !list.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        let uri = list.at_view(i)?.as_str()?
+        if !safe_redirect(uri) { return .None }
+        out.push(uri)
+    }
+    .Some(out)
+}
+
+/// The name an app gives itself, or else the host of `address`.
+priv fn client_name_of(sent: std.json.Value, address: str) -> str {
+    let given: str = match sent.get_view("client_name") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let name = cut(trimmed(given), 100)
+    if name.is_empty() { host_of(address) } else { name }
+}
+
+/// A client ID that is an https address points at a JSON document describing the app (the MCP
+/// spec's client ID metadata documents). It is only fetched from the consent screen, behind the
+/// access key, so nobody else can make the server fetch addresses.
+priv fn described_client(address: str) -> Client needs { Memory, http.Client, std.sys.Clock } fails { Rejected } {
+    if Memory.description(address) is .Some(kept) && now_ms() - kept.at < DESCRIPTION_TTL { return kept.client }
+    let client = fetch_client(address) ?? fail Rejected { message: "The app's description could not be read. Try connecting again from the app." }
+    Memory.describe(address, Described { client: client.clone(), at: now_ms() })
+    client
+}
+
+priv fn fetch_client(address: str) -> Option<Client> needs { http.Client } {
+    let url = (try std.url.parse(address)).ok()?
+    if url.path == "/" || !is_public_name(url.host) { return .None }
+    let request = (try http.ClientRequest.get(address).with_header("Accept", "application/json")).ok()?
+        .with_timeout(http.ClientTimeout { total_ms: 5000 })
+        .with_max_response_bytes(64_000)
+    let response = (try http.Client.execute(request)).ok()?
+    if !response.is_ok() { return .None }
+    let doc = (try std.json.Value.parse_bytes(response.bytes())).ok()?
+    if doc.get_view("client_id")?.as_str()? != address { return .None }
+    .Some(Client { id: address.clone(), name: client_name_of(doc, address), redirect_uris: redirect_uris_of(doc)? })
+}
+
+/// Whether a host can be a public app's. A link could point the consent screen at the home network.
+fn is_public_name(host: str) -> bool {
+    if !host.contains(".") || host.starts_with("[") { return false }
+    for suffix in [".local", ".internal", ".lan", ".home", ".arpa"] {
+        if host.ends_with(suffix) { return false }
+    }
+    let bytes: [u8] = host
+    for b in bytes {
+        if b != '.' && (b < '0' || b > '9') { return true }
+    }
+    false
+}
+
+@derive(sql.Row)
+struct ClientRow { name: str, @sql.Row(column: "redirectUris") redirect_uris: str }
+
+/// The client behind a request, once the request is one this server can answer: a code with PKCE, to
+/// an address the app registered.
+fn check_request(params: ConnectParams) -> Client needs { sql.Db, Memory, http.Client, std.sys.Clock } fails { Rejected, sql.Error } {
+    let id: str = params.client_id.clone()
+    let client = if id.starts_with("https://") {
+        described_client(id)?
+    } else {
+        let row = sql"SELECT name, redirectUris FROM oauth_client WHERE id = $id".query_opt<ClientRow>()?
+            ?? fail Rejected { message: "This app is not registered here. Connect it again from the app." }
+        Client { id, name: row.name, redirect_uris: names(row.redirect_uris) }
+    }
+    if !redirect_allowed(client.redirect_uris, params.redirect_uri) { fail Rejected { message: "The app asked to be sent back to an address it did not register." } }
+    if params.response_type != "code" { fail Rejected { message: "The app asked for something other than an authorization code." } }
+    if params.code_challenge.is_empty() || (params.code_challenge_method ?? "") != "S256" { fail Rejected { message: "The app did not use PKCE (S256), which this server requires." } }
+    client
+}
+
+/// The user's answer. Gives the address to send the browser back to, with a code or with access_denied.
+fn decide(params: ConnectParams, approve: bool, tools: Vec<str>) -> str needs { sql.Db, Site, Memory, http.Client, std.sys.Clock, std.sys.Random } fails { Rejected, sql.Error, std.os.Errno } {
+    let client = check_request(params)?
+    let answer: Vec<(str, str)> = []
+    if approve {
+        // Connecting the same app again keeps its agent, with the tools picked now.
+        let before = agent_of_client(client.id)?
+        let row = before ?? AgentRow { id: std.Uuid.v4()?.text(), name: "", client_id: .Some(client.id.clone()), host: .None, tools: "", created_at: now_ms(), last_used_at: .None }
+        row.name = client.name.clone()
+        row.host = .Some(host_of(params.redirect_uri))
+        row.tools = std.json.encode(tools)
+        put_agent(row)?
+        let code = secret(32)?
+        Memory.keep_code(sha256_hex(code), Code { agent_id: row.id.clone(), client_id: client.id.clone(), redirect_uri: params.redirect_uri.clone(), challenge: params.code_challenge.clone(), expires_at: now_ms() + CODE_TTL })
+        answer.push(("code", code))
+    } else {
+        answer.push(("error", "access_denied"))
+        answer.push(("error_description", "The user said no"))
+    }
+    if params.state is .Some(state) { answer.push(("state", state.clone())) }
+    answer.push(("iss", Site.url()))
+    with_params(params.redirect_uri, answer)
+}
+
+/// The token endpoint: a code or a refresh token for new tokens.
+fn exchange(form: Vec<(str, str)>) -> Answer needs { sql.Db, Memory, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let field = http.Form.get_cloned(form, "grant_type") ?? ""
+    let client_id = http.Form.get_cloned(form, "client_id")
+    let now = now_ms()
+    if field == "authorization_code" {
+        let unknown = oauth_error(400, "invalid_grant", "The code is unknown, used or expired")
+        let code = Memory.take_code(sha256_hex(http.Form.get_cloned(form, "code") ?? "")) ?? return unknown
+        if code.expires_at < now || agent_row(code.agent_id)? is .None { return unknown }
+        // OAuth 2.1 no longer asks for redirect_uri here; PKCE binds the code. When it is sent, it must match.
+        let sent_back_to = http.Form.get_cloned(form, "redirect_uri") ?? code.redirect_uri.clone()
+        if (client_id ?? "") != code.client_id || sent_back_to != code.redirect_uri { return oauth_error(400, "invalid_grant", "The code was given to another app or address") }
+        let verifier = http.Form.get_cloned(form, "code_verifier") ?? ""
+        if std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad) != code.challenge { return oauth_error(400, "invalid_grant", "The code verifier does not match") }
+        return issue(code.agent_id)?
+    }
+    if field == "refresh_token" {
+        let unknown = oauth_error(400, "invalid_grant", "The refresh token is unknown, expired or was disconnected")
+        let token = http.Form.get_cloned(form, "refresh_token") ?? ""
+        let found = token_row(token)? ?? return unknown
+        if found.kind != "refresh" || (found.expires_at ?? now) <= now { return unknown }
+        let row = agent_row(found.agent_id)? ?? return unknown
+        if client_id is .Some(_) && client_id != row.client_id { return unknown }
+        // Each refresh token is replaced by the new pair. It keeps working a few seconds, for an app that refreshed twice at once.
+        let _ = sql"UPDATE agent_token SET expiresAt = MIN(expiresAt, ${now + REFRESH_GRACE}) WHERE hash = ${sha256_hex(token)}".exec()?
+        return issue(row.id)?
+    }
+    oauth_error(400, "unsupported_grant_type", "Use authorization_code or refresh_token")
+}
+
+/// Hands out a new access and refresh token pair to an OAuth agent.
+priv fn issue(agent_id: str) -> Answer needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let now = now_ms()
+    let access = secret(32)?
+    let refresh = secret(32)?
+    let _ = sql"DELETE FROM agent_token WHERE agentId = $agent_id AND expiresAt < $now".exec()?
+    put_token(access, agent_id, "access", .Some(now + ACCESS_TTL))?
+    put_token(refresh, agent_id, "refresh", .Some(now + REFRESH_TTL))?
+    Answer { status: 200, body: "{\"access_token\":\"$access\",\"token_type\":\"Bearer\",\"expires_in\":${ACCESS_TTL / 1000},\"refresh_token\":\"$refresh\"}" }
+}

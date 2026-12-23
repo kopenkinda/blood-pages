@@ -1,0 +1,25 @@
+# Installed and built
+node_modules
+dist
+*.tsbuildinfo
+.blood
+/server/pages
+
+# Every page and agent of a running server
+/server/data
+*.db
+*.db-shm
+*.db-wal
+
+# Keys
+.env
+.env.*
+!.env.example
+
+# This machine only
+.scratch
+*.local
+*.log
+.DS_Store
+CLAUDE.local.md
+.claude/settings.local.json

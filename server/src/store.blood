@@ -1,0 +1,267 @@
+/// Pages and their revisions. A page is an address (/p/<slug>) and, when it is protected, a password.
+/// Each publish to a slug adds a revision, so every earlier version stays readable at
+/// /p/<slug>/<number>. The one exception is a force push (`replace`), which overwrites the latest
+/// revision in place, for taking back something that should not have been published. The password
+/// belongs to the page, not to a revision: setting it protects every revision, and a visitor who
+/// knows it can read them all.
+///
+/// Passwords are kept as scrypt hashes. A visitor who types the right one gets a cookie for that page
+/// holding a signature of the page and its current hash, so changing or removing the password ends
+/// every visitor's access at once.
+namespace pages
+
+/// Bigger than any document an agent writes by hand, small enough that a mistake cannot fill the disk.
+const MAX_HTML: u64 = 5_000_000
+
+/// A page as lists show it: its latest revision's title, and whether it asks visitors for a password.
+/// A revision's number counts up from 1 and none is ever removed alone, so the latest's number is how
+/// many there are.
+@derive(sql.Row, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PageInfo {
+    pub slug: str,
+    pub title: str,
+    pub protected: bool,
+    pub revisions: i64,
+    @sql.Row(column: "createdAt") pub created_at: i64,
+    @sql.Row(column: "updatedAt") pub updated_at: i64,
+}
+
+/// One published version of a page. `by` is the agent that published it, `note` what it said changed.
+@derive(sql.Row, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Revision {
+    pub number: i64,
+    pub title: str,
+    pub note: str,
+    pub by: str,
+    @sql.Row(column: "createdAt") pub created_at: i64,
+}
+
+@derive(sql.Row)
+struct Document {
+    number: i64,
+    title: str,
+    note: str,
+    by: str,
+    @sql.Row(column: "createdAt") created_at: i64,
+    html: str,
+}
+
+fn Document.revision(d: Document) -> Revision {
+    Revision { number: d.number, title: d.title.clone(), note: d.note.clone(), by: d.by.clone(), created_at: d.created_at }
+}
+
+/// What a publish does to the page's password.
+enum Password {
+    Keep,
+    Remove,
+    Set(str),
+}
+
+struct Publish {
+    slug: str,
+    title: Option<str>,
+    note: Option<str>,
+    password: Password,
+    /// Who published: the agent's name.
+    by: str,
+    /// Overwrites the latest revision, keeping its number, instead of adding one. Its old document is gone for good.
+    replace: bool,
+}
+
+struct Published {
+    page: PageInfo,
+    revision: Revision,
+    /// The document was already the latest revision, so nothing was added.
+    unchanged: bool,
+}
+
+/// Every page, the one changed last first. SQLite has to read each page's whole document to get past
+/// it to the date, so the list is remembered until something here changes it.
+fn all_pages() -> Vec<PageInfo> needs { sql.Db, Memory } fails { sql.Error } {
+    if Memory.page_list() is .Some(kept) { return kept.clone() }
+    let pages = sql"""
+        SELECT p.slug, r.title, p.passwordHash IS NOT NULL AS protected, r.number AS revisions, p.createdAt, r.createdAt AS updatedAt
+        FROM page p JOIN (SELECT slug, MAX(number) AS number FROM revision GROUP BY slug) l ON l.slug = p.slug
+        JOIN revision r ON r.slug = l.slug AND r.number = l.number ORDER BY r.createdAt DESC
+        """.query_as<PageInfo>()?
+    Memory.keep_page_list(.Some(pages.clone()))
+    pages
+}
+
+fn page_info(slug: str) -> Option<PageInfo> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT p.slug, r.title, p.passwordHash IS NOT NULL AS protected, r.number AS revisions, p.createdAt, r.createdAt AS updatedAt
+        FROM page p JOIN revision r ON r.slug = p.slug WHERE p.slug = $slug ORDER BY r.number DESC LIMIT 1
+        """.query_opt<PageInfo>()?
+}
+
+/// A page's revisions, newest first, without their documents.
+fn revisions_of(slug: str) -> Vec<Revision> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT number, title, note, by, createdAt FROM revision WHERE slug = $slug ORDER BY number DESC".query_as<Revision>()?
+}
+
+/// One revision with its document: the latest when `number` is left out.
+fn document(slug: str, number: Option<i64>) -> Option<Document> needs { sql.Db } fails { sql.Error } {
+    match number {
+        .None => sql"SELECT number, title, note, by, createdAt, html FROM revision WHERE slug = $slug ORDER BY number DESC LIMIT 1".query_opt<Document>()?
+        .Some(n) => sql"SELECT number, title, note, by, createdAt, html FROM revision WHERE slug = $slug AND number = $n".query_opt<Document>()?
+    }
+}
+
+@derive(sql.Row)
+struct Lock {
+    @sql.Row(column: "passwordHash") hash: Option<str>,
+    @sql.Row(column: "createdAt") created_at: i64,
+}
+
+/// The page's password hash, or null for a public page; `.None` when there is no such page.
+fn lock_of(slug: str) -> Option<Lock> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT passwordHash, createdAt FROM page WHERE slug = $slug".query_opt<Lock>()?
+}
+
+/// Adds a revision, making the page if it is new. A document identical to the latest revision, with
+/// the same title, adds nothing (`unchanged`), since agents retry; a password change still applies.
+fn publish(p: Publish, html: str) -> Published needs { sql.Db, Memory, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let hash: Option<str> = if p.password is .Set(password) { .Some(hash_password(password)?) } else { .None }
+    // One transaction, so a page never exists without a revision.
+    let tx = sql.Db.begin(.Immediate)?
+    let published = try { provide { sql.InTx(tx) } { save(p, html, hash)? } } catch {
+        e => {
+            sql.Db.rollback(tx) ?? ()
+            fail e
+        }
+    }
+    sql.Db.commit(tx)?
+    Memory.keep_page_list(.None)
+    published
+}
+
+priv fn save(p: Publish, html: str, hash: Option<str>) -> Published needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    let slug: str = p.slug.clone()
+    let lock = lock_of(slug)?
+    if lock is .None {
+        let _ = sql"INSERT INTO page (slug, passwordHash, createdAt) VALUES ($slug, $hash, $now)".exec()?
+    } else if !(p.password is .Keep) {
+        let _ = sql"UPDATE page SET passwordHash = $hash WHERE slug = $slug".exec()?
+    }
+    let latest = document(slug, .None)?
+    let title = cut(trimmed(p.title ?? ""), 200)
+    if title.is_empty() { title = title_of(html) }
+    if title.is_empty() { title = if latest is .Some(l) { l.title.clone() } else { slug.clone() } }
+    let number: i64 = 1
+    if latest is .Some(l) {
+        if l.html == html && l.title == title {
+            return Published { page: page_after(p, lock, hash, l.revision()), revision: l.revision(), unchanged: true }
+        }
+        // A force push takes the latest's number, so it overwrites it; otherwise the next number.
+        number = if p.replace { l.number } else { l.number + 1 }
+    }
+    let revision = Revision { number, title, note: cut(trimmed(p.note ?? ""), 500), by: p.by.clone(), created_at: now }
+    let _ = sql"INSERT OR REPLACE INTO revision (slug, number, title, note, by, html, createdAt) VALUES ($slug, $number, ${revision.title}, ${revision.note}, ${revision.by}, $html, $now)".exec()?
+    Published { page: page_after(p, lock, hash, revision), revision, unchanged: false }
+}
+
+/// The page as a publish leaves it, with `latest` its latest revision, so it need not be read back.
+priv fn page_after(p: Publish, before: Option<Lock>, hash: Option<str>, latest: Revision) -> PageInfo {
+    let created_at = latest.created_at
+    let was_protected = false
+    if before is .Some(lock) {
+        created_at = lock.created_at
+        was_protected = lock.hash is .Some(_)
+    }
+    PageInfo {
+        slug: p.slug.clone(),
+        title: latest.title.clone(),
+        protected: if p.password is .Keep { was_protected } else { hash is .Some(_) },
+        revisions: latest.number,
+        created_at,
+        updated_at: latest.created_at,
+    }
+}
+
+/// Protects the page with `password`, or makes it public with `.None`. `.None` when there is no such page.
+fn set_password(slug: str, password: Option<str>) -> Option<PageInfo> needs { sql.Db, Memory, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    if lock_of(slug)? is .None { return .None }
+    let hash: Option<str> = if password is .Some(p) { .Some(hash_password(p)?) } else { .None }
+    let _ = sql"UPDATE page SET passwordHash = $hash WHERE slug = $slug".exec()?
+    Memory.keep_page_list(.None)
+    page_info(slug)?
+}
+
+/// Removes the page and every revision of it. Whether there was one.
+fn remove_page(slug: str) -> bool needs { sql.Db, Memory } fails { sql.Error } {
+    let removed = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let _ = tx.exec(sql"DELETE FROM revision WHERE slug = $slug")?
+        tx.exec(sql"DELETE FROM page WHERE slug = $slug")? > 0
+    })?
+    Memory.keep_page_list(.None)
+    removed
+}
+
+/// The value of the page's cookie when `password` is the page's.
+fn unlock(slug: str, password: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let lock = lock_of(slug)? ?? return .None
+    let hash = lock.hash ?? return .None
+    if password_matches(password, hash) { .Some(page_signature(slug, hash)?) } else { .None }
+}
+
+/// Whether a cookie the visitor sent still opens the page with this password hash.
+fn opens(slug: str, hash: str, given: Option<str>) -> bool needs { sql.Db } fails { sql.Error } {
+    let cookie = given ?? return false
+    std.crypto.ct_eq(cookie, page_signature(slug, hash)?)
+}
+
+priv fn page_signature(slug: str, hash: str) -> str needs { sql.Db } fails { sql.Error } {
+    let key = kv_get("cookieSecret")? ?? fail .NotFound
+    std.enc.base64_str(std.crypto.hmac_sha256(key, "$slug\n$hash"), .UrlNoPad)
+}
+
+/// Signs page cookies. Made once and kept, so visitors stay in across restarts.
+fn prepare_cookie_secret() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    if kv_get("cookieSecret")? is .None { kv_put("cookieSecret", secret(32)?)? }
+}
+
+/// `salt:hash` in hex.
+fn hash_password(password: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let salt = std.sys.Random.bytes(16)?
+    "${std.enc.hex_str(salt)}:${std.enc.hex_str(scrypt(password, salt))}"
+}
+
+fn password_matches(password: str, stored: str) -> bool {
+    let colon = stored.find(":") ?? return false
+    let salt = std.enc.hex_decode_vec(stored[0..colon]) ?? return false
+    let hash = std.enc.hex_decode_vec(stored[colon + 1..]) ?? return false
+    std.crypto.ct_eq(scrypt(password, salt), hash)
+}
+
+const ENTITIES: [(str, str); 7] = [("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"), ("&nbsp;", " ")]
+
+/// The document's own <title>, for a page published without one, or "".
+fn title_of(html: str) -> str {
+    let open = find_any_case(html, "<title", 0) ?? return ""
+    let from = tag_end(html, open) ?? return ""
+    let to = find_any_case(html, "</title>", from) ?? return ""
+    let raw: view str = html[from..to]
+    let text: str = ""
+    let at: u64 = 0
+    while at < raw.len() {
+        let used: u64 = 0
+        for (entity, plain) in ENTITIES {
+            if raw.matches_at(at, entity) {
+                text.push(plain)
+                used = entity.len()
+                break
+            }
+        }
+        if used == 0 {
+            let c = std.text.decode_char(raw, at)
+            text.push_scalar(c.c)
+            used = c.len
+        }
+        at += used
+    }
+    cut(trimmed(single_spaced(text)), 200)
+}

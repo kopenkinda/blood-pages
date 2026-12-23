@@ -1,0 +1,11 @@
+.git
+.scratch
+**/node_modules
+dist
+*.tsbuildinfo
+server/.blood
+server/pages
+server/data
+**/.env
+**/.env.*
+CLAUDE.local.md

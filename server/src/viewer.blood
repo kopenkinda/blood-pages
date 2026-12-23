@@ -1,0 +1,161 @@
+/// What visitors see, at /p/...: a page's latest revision at /p/<slug>, an earlier one at
+/// /p/<slug>/<number>, and the list of them at /p/<slug>/revisions. A protected page first asks for
+/// its password, which lets the visitor into that page and all its revisions. The owner's browser
+/// (unlocked with the access key) is let into every page without asking.
+///
+/// A page's HTML was written by an agent, and its scripts run. The sandbox in its Content Security
+/// Policy gives the document an origin of its own, so its scripts cannot read this site's cookies or
+/// call its API, the same as if it were served from another domain.
+namespace pages
+
+/// The sandbox leaves a page no storage, so reading localStorage throws and many generated pages
+/// would break. This gives such a page an in-memory localStorage and sessionStorage instead: they
+/// work, and are forgotten when the page reloads.
+const STORAGE: str = r#"<script>(()=>{const make=()=>{const m=new Map();return{get length(){return m.size},key:(i)=>[...m.keys()][i]??null,getItem:(k)=>m.has(String(k))?m.get(String(k)):null,setItem:(k,v)=>void m.set(String(k),String(v)),removeItem:(k)=>void m.delete(String(k)),clear:()=>m.clear()}};for(const name of["localStorage","sessionStorage"])try{window[name]}catch{Object.defineProperty(window,name,{value:make(),configurable:true})}})()</script>"#
+
+const SANDBOX: str = "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads"
+/// For the few screens this file draws itself: nothing loads but their own styles, and forms post only here.
+const OWN: str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'self'"
+const HTML: str = "text/html; charset=utf-8"
+
+/// Where STORAGE goes, first in the document: after <head>, else after the doctype (before it, the
+/// page would render in quirks mode), else at the start.
+priv fn storage_at(html: str) -> u64 {
+    let from: u64 = 0
+    while find_any_case(html, "<head", from) is .Some(at) {
+        let after = at + 5
+        // <header> is another tag.
+        if after < html.len() && (html.byte(after) == '>' || is_space(html.byte(after).to_u32())) {
+            return tag_end(html, after) ?? 0
+        }
+        from = after
+    }
+    let doctype = find_any_case(html, "<!doctype", 0) ?? return 0
+    tag_end(html, doctype) ?? 0
+}
+
+priv fn with_storage(html: str) -> str {
+    let at = storage_at(html)
+    let out = std.text.with_capacity(html.len() + STORAGE.len())
+    out.push(html[0..at])
+    out.push(STORAGE)
+    out.push(html[at..])
+    out
+}
+
+fn escaped(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        if c == '&' || c == '<' || c == '>' || c == '"' || c == '\'' { out.push("&#${c.to_u64()};") } else { out.push_scalar(c) }
+    }
+    out
+}
+
+/// One of this file's own screens, plain and readable in light and dark.
+priv fn screen(status: u16, title: str, body: str) -> http.Response {
+    let html = """
+        <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escaped(title)}</title>
+        <style>
+        :root{color-scheme:light dark;font:16px/1.5 system-ui,sans-serif}
+        body{max-width:36rem;margin:0 auto;padding:12vh 1.25rem 3rem}
+        h1{font-size:1.25rem;margin:0 0 .25rem}p{margin:.25rem 0 1rem;color:GrayText}
+        form{display:flex;gap:.5rem}input{flex:1;font:inherit;padding:.5rem .75rem;border:1px solid GrayText;border-radius:.5rem;background:Canvas;color:CanvasText}
+        button{font:inherit;padding:.5rem 1rem;border:0;border-radius:.5rem;background:CanvasText;color:Canvas;cursor:pointer}
+        ol{list-style:none;padding:0;margin:1.5rem 0}li{padding:.75rem 0;border-top:1px solid color-mix(in srgb,GrayText 30%,transparent)}
+        li span{display:block;color:GrayText;font-size:.875rem}a{color:LinkText}.wrong{color:#d33}
+        </style></head><body>$body</body></html>
+        """
+    http.Response { status, content_type: HTML, headers: "Content-Security-Policy: $OWN\r\nCache-Control: no-store\r\nX-Robots-Tag: noindex\r\n", body: .Text(html) }
+}
+
+priv fn missing() -> http.Response {
+    screen(404, "Not found", "<h1>There is no page here</h1><p>It may have been deleted, or the address is mistyped.</p>")
+}
+
+/// Shows nothing of the page, not even its title: a title can give away what a protected page is about.
+priv fn password_form(wrong: str) -> http.Response {
+    let alert = if wrong.is_empty() { "" } else { "<p class=\"wrong\" role=\"alert\">$wrong</p>" }
+    screen(401, "Protected page", """
+        <h1>This page is protected</h1><p>Type its password to read it.</p>
+        <form method="post"><input type="password" name="password" aria-label="Password" autocomplete="current-password" required autofocus><button>Open</button></form>
+        $alert
+        """)
+}
+
+priv fn revision_list(slug: str, revisions: Vec<Revision>) -> http.Response {
+    let latest = revisions.get_view(0) ?? return missing()
+    let title: str = latest.title.clone()
+    let plural = if revisions.len() == 1 { "revision" } else { "revisions" }
+    let body = "<h1>${escaped(title)}</h1><p>${revisions.len()} $plural. <a href=\"/p/$slug\">Open the latest</a></p>\n<ol>"
+    for r in revisions {
+        body.push("<li><a href=\"/p/$slug/${r.number}\">Revision ${r.number}")
+        if r.title != title { body.push(": ${escaped(r.title)}") }
+        body.push("</a>")
+        if !r.note.is_empty() { body.push(" ${escaped(r.note)}") }
+        let when = iso(r.created_at)
+        body.push("<span>${escaped(r.by)}, ${when[0..10]} ${when[11..16]} UTC</span></li>")
+    }
+    body.push("</ol>")
+    screen(200, "$title: revisions", body)
+}
+
+/// Which part of a page an address names.
+@derive(Copy)
+enum Which {
+    Latest,
+    Numbered(i64),
+    Revisions,
+}
+
+/// Only /p/<slug>, /p/<slug>/<number> and /p/<slug>/revisions; a trailing slash is the same address.
+priv fn which_of(parts: Vec<str>) -> Option<Which> {
+    if parts.len() > 2 && !(parts.len() == 3 && parts[2].is_empty()) { return .None }
+    let which: str = if parts.len() > 1 { parts[1].clone() } else { "" }
+    if which.is_empty() { return .Some(.Latest) }
+    if which == "revisions" { return .Some(.Revisions) }
+    if which.byte(0) < '1' || which.byte(0) > '9' { return .None }
+    .Some(.Numbered(std.num.parse_i64(which) ?? return .None))
+}
+
+/// Answers a GET or a POST under /p/; `asked` is what follows it, which may still have "." and ".." steps.
+fn view_page(req: http.Request, asked: str) -> http.Response needs { sql.Db, Site, Memory, std.sys.Clock } fails { sql.Error } {
+    let rest: str = asked.clone()
+    if asked.contains(".") {
+        let url = std.url.parse("http://local/p/$asked") ?? return missing()
+        if !url.path.starts_with("/p/") { return missing() }
+        rest = url.path[3..].clone()
+    }
+    let parts = rest.split("/")
+    let slug: str = parts[0].clone()
+    let which = which_of(parts) ?? return missing()
+    let lock = lock_of(slug)? ?? return missing()
+
+    if lock.hash is .Some(hash) && !is_owner(req) && !opens(slug, hash, cookie(req, "page_$slug"))? {
+        if !(req.method() is .Post) { return password_form("") }
+        if Memory.is_locked(slug, now_ms()) { return password_form("Too many wrong passwords. Try again in a few minutes.") }
+        let fields = http.Form.parse(std.text.from_utf8_lossy(req.body_bytes()))
+        let value = unlock(slug, http.Form.get_cloned(fields, "password") ?? "")? ?? {
+            Memory.wrong_password(slug, now_ms())
+            return password_form("That is not the password.")
+        }
+        // Back to the same address as a GET, so reloading does not post the password again.
+        return http.Response.empty(303)
+            .with_header("Location", "/p/$rest")
+            .with_header("Set-Cookie", new_cookie("page_$slug", value, "/p/$slug", 30))
+    }
+
+    let number: Option<i64> = match which {
+        .Revisions => return revision_list(slug, revisions_of(slug)?)
+        .Numbered(n) => .Some(n)
+        .Latest => .None
+    }
+    let found = document(slug, number)? ?? return missing()
+    // A protected page is never kept by a shared cache, and a public one is checked again each time, since a new revision can come at any moment.
+    let cache = if lock.hash is .Some(_) { "private, no-store" } else { "no-cache" }
+    http.Response {
+        status: 200,
+        content_type: HTML,
+        headers: "Content-Security-Policy: $SANDBOX\r\nCache-Control: $cache\r\nX-Content-Type-Options: nosniff\r\nX-Robots-Tag: noindex\r\n",
+        body: .Text(with_storage(found.html)),
+    }
+}

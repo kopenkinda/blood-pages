@@ -1,0 +1,173 @@
+/// The HTTP API the owner's app talks to (the pages and their revisions, and the agents), and the
+/// public half of the OAuth server, which an agent's app talks to without the user: where everything
+/// is, registering itself, and trading a code or a refresh token for tokens. The user's half is the
+/// consent screen at /connect, which is the app's own page and uses /api/agents/connect.
+///
+/// The app's types for these answers are in src/lib/api.ts. Change both together.
+namespace pages
+
+@derive(std.Json)
+struct Login { key: str }
+
+@derive(std.Json)
+struct NewAgent { name: str, tools: Vec<str> }
+
+@derive(std.Json)
+struct AgentChange { name: Option<str>, tools: Option<Vec<str>> }
+
+@derive(std.Json)
+struct Decision { params: ConnectParams, approve: bool, tools: Vec<str> }
+
+priv fn bad_request() -> http.Response { http.Response.empty(400) }
+
+priv fn not_found() -> http.Response { json_reply(404, "{\"_tag\":\"NotFound\"}") }
+
+fn locked() -> http.Response { json_reply(401, "{\"_tag\":\"Unauthorized\"}") }
+
+priv fn rejected(message: str) -> http.Response { json_reply(400, "{\"_tag\":\"ConnectRejected\",\"message\":${std.json.encode(message)}}") }
+
+priv fn done() -> http.Response { http.Response.empty(204) }
+
+priv fn body_text(req: http.Request) -> str { std.text.from_utf8_lossy(req.body_bytes()) }
+
+/// Unlocks the owner's app: the right key is answered with the cookie that keeps it open for a year.
+fn login(req: http.Request) -> http.Response needs { Site } {
+    let sent = std.json.decode<Login>(body_text(req)) ?? return http.Response.empty(401)
+    if !key_matches(sent.key) { return http.Response.empty(401) }
+    done().with_header("Set-Cookie", new_cookie(OWNER_COOKIE, Site.access_key(), "/", 365))
+}
+
+// Pages.
+
+fn api_pages() -> http.Response needs { sql.Db, Memory } fails { sql.Error } { json_reply(200, std.json.encode(all_pages()?)) }
+
+fn api_page(slug: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let page = page_info(slug)? ?? return not_found()
+    json_reply(200, "{\"page\":${std.json.encode(page)},\"revisions\":${std.json.encode(revisions_of(slug)?)}}")
+}
+
+/// A password protects the page and all its revisions; null makes it public. Visitors who were let in with the old one are asked again.
+fn api_password(req: http.Request, slug: str) -> http.Response needs { sql.Db, Memory, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let sent = std.json.Value.parse(body_text(req)) ?? return bad_request()
+    let given = sent.get_view("password") ?? return bad_request()
+    let password: Option<str> = if given.is_null() { .None } else { .Some(given.as_str() ?? return bad_request()) }
+    if password is .Some(p) && std.text.char_count(p) < 4 { return bad_request() }
+    let page = set_password(slug, password)? ?? return not_found()
+    json_reply(200, std.json.encode(page))
+}
+
+fn api_remove_page(slug: str) -> http.Response needs { sql.Db, Memory } fails { sql.Error } {
+    let _ = remove_page(slug)?
+    done()
+}
+
+// Agents.
+
+/// Every tool, as the consent screen and the Agents panel show it.
+priv fn tool_infos() -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for t in catalog() {
+        w.begin_object()
+        w.field_str("name", t.name)
+        w.field_str("title", t.title)
+        w.field_str("description", t.description)
+        w.field_bool("readOnly", t.read_only)
+        w.field_bool("destructive", t.destructive)
+        w.field_bool("suggested", t.suggested)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+fn api_agents() -> http.Response needs { sql.Db, Site } fails { sql.Error } {
+    json_reply(200, "{\"address\":${std.json.encode("${Site.url()}/mcp")},\"tools\":${tool_infos()},\"agents\":${std.json.encode(all_agents()?)}}")
+}
+
+fn api_mint(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let sent = std.json.decode<NewAgent>(body_text(req)) ?? return bad_request()
+    let (agent, token) = mint(sent.name, known_tools(sent.tools))?
+    json_reply(200, "{\"agent\":${std.json.encode(agent)},\"token\":\"$token\"}")
+}
+
+fn api_change_agent(req: http.Request, id: str) -> http.Response needs { sql.Db, Memory } fails { sql.Error } {
+    let sent = std.json.decode<AgentChange>(body_text(req)) ?? return bad_request()
+    let tools: Option<Vec<str>> = if sent.tools is .Some(names) { .Some(known_tools(names)) } else { .None }
+    let agent = change_agent(id, sent.name, tools)? ?? return not_found()
+    if tools is .Some(_) { Memory.tools_changed() }
+    json_reply(200, std.json.encode(agent))
+}
+
+fn api_remove_agent(id: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    remove_agent(id)?
+    done()
+}
+
+/// The consent screen's question: what is asking, and what it was allowed before if it connected already.
+fn api_connect(req: http.Request) -> http.Response needs { sql.Db, Memory, http.Client, std.sys.Clock } fails { sql.Error } {
+    let query = http.Form.parse(std.text.from_utf8_lossy(req.query()))
+    let params = connect_params(query) ?? return bad_request()
+    let client = try { check_request(params)? } catch {
+        Rejected { message } => return rejected(message)
+        _ => ?
+    }
+    let before = agent_of_client(client.id)?
+    let allowed = if before is .Some(a) { a.tools.clone() } else { "null" }
+    json_reply(200, "{\"name\":${std.json.encode(client.name)},\"host\":${std.json.encode(host_of(params.redirect_uri))},\"tools\":${tool_infos()},\"allowed\":$allowed}")
+}
+
+priv fn connect_params(query: Vec<(str, str)>) -> Option<ConnectParams> {
+    .Some(ConnectParams {
+        client_id: http.Form.get_cloned(query, "client_id")?,
+        redirect_uri: http.Form.get_cloned(query, "redirect_uri")?,
+        response_type: http.Form.get_cloned(query, "response_type")?,
+        code_challenge: http.Form.get_cloned(query, "code_challenge")?,
+        code_challenge_method: http.Form.get_cloned(query, "code_challenge_method"),
+        state: http.Form.get_cloned(query, "state"),
+    })
+}
+
+/// The user's answer to it. `redirect` is where to send the browser: back to the agent's app, with a code or with access_denied.
+fn api_decide(req: http.Request) -> http.Response needs { sql.Db, Site, Memory, http.Client, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let sent = std.json.decode<Decision>(body_text(req)) ?? return bad_request()
+    let redirect = try { decide(sent.params, sent.approve, known_tools(sent.tools))? } catch {
+        Rejected { message } => return rejected(message)
+        _ => ?
+    }
+    json_reply(200, "{\"redirect\":${std.json.encode(redirect)}}")
+}
+
+// OAuth's public half. Apps may call these from a browser, so they answer any origin. Nothing here reads a cookie.
+
+/// Nothing an app sends here is more than a few hundred bytes; anyone may call these, so more is refused unread.
+const MAX_OAUTH_BODY: u64 = 16_000
+const CORS: str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, authorization, mcp-protocol-version\r\n"
+
+priv fn oauth_reply(answer: Answer) -> http.Response {
+    http.Response { status: answer.status, content_type: "application/json", headers: "${CORS}Cache-Control: no-store\r\n", body: .Text(answer.body.clone()) }
+}
+
+fn oauth_preflight() -> http.Response { http.Response { status: 204, content_type: "", headers: CORS, body: .Empty } }
+
+fn oauth_too_large() -> http.Response { oauth_reply(oauth_error(413, "invalid_request", "Too large")) }
+
+/// RFC 9728: the MCP endpoint is protected, and this server issues its tokens.
+fn oauth_resource() -> http.Response needs { Site } {
+    let site = Site.url()
+    oauth_reply(Answer { status: 200, body: "{\"resource\":\"$site/mcp\",\"authorization_servers\":[\"$site\"],\"bearer_methods_supported\":[\"header\"],\"resource_name\":\"pages\"}" })
+}
+
+/// RFC 8414. The authorization endpoint is the app's consent page.
+fn oauth_server() -> http.Response needs { Site } {
+    let site = Site.url()
+    oauth_reply(Answer { status: 200, body: "{\"issuer\":\"$site\",\"authorization_endpoint\":\"$site/connect\",\"token_endpoint\":\"$site/oauth/token\",\"registration_endpoint\":\"$site/oauth/register\",\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"code_challenge_methods_supported\":[\"S256\"],\"token_endpoint_auth_methods_supported\":[\"none\"],\"client_id_metadata_document_supported\":true,\"authorization_response_iss_parameter_supported\":true}" })
+}
+
+fn oauth_register(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    oauth_reply(register((try std.json.Value.parse(body_text(req))).ok())?)
+}
+
+fn oauth_token(req: http.Request) -> http.Response needs { sql.Db, Memory, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    oauth_reply(exchange(http.Form.parse(body_text(req)))?)
+}

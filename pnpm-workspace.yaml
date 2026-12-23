@@ -1,0 +1,6 @@
+# Nothing published in the last day gets installed: that is when a hijacked release is caught.
+minimumReleaseAge: 1440
+
+allowBuilds:
+  esbuild: true
+  msw: false

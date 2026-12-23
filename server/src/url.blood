@@ -1,0 +1,61 @@
+/// Addresses apps ask to be sent back to: which are safe, which match, and adding the answer to one.
+namespace pages
+
+/// A redirect address an app may register: anything but a scheme that runs code in the browser.
+fn safe_redirect(uri: str) -> bool {
+    if uri.len() > 2000 { return false }
+    let url = std.url.parse(uri) ?? return false
+    for scheme in ["javascript", "data", "vbscript", "file", "blob"] {
+        if url.scheme == scheme { return false }
+    }
+    true
+}
+
+/// Whether the app may be sent back to `given`. A native app listening on the user's own machine
+/// registers its loopback address without a port and picks a free one each time (RFC 8252, 7.3).
+fn redirect_allowed(registered: Vec<str>, given: str) -> bool {
+    if registered.contains(given) { return true }
+    let url = std.url.parse(given) ?? return false
+    if url.scheme != "http" || !(url.host == "localhost" || url.host == "127.0.0.1" || url.host == "[::1]") { return false }
+    for r in registered {
+        let known = std.url.parse(r) ?? continue
+        known.port = url.port
+        if same_address(known, url) { return true }
+    }
+    false
+}
+
+/// The whole address as text still has the port it was read with, so the parts are compared.
+priv fn same_address(a: std.url.Url, b: std.url.Url) -> bool {
+    let same_place = a.scheme == b.scheme && a.userinfo == b.userinfo && a.host == b.host && a.port == b.port
+    same_place && a.path == b.path && a.query == b.query && a.fragment == b.fragment
+}
+
+/// The host of an address with its port, when it names one.
+fn host_of(uri: str) -> str {
+    let url = std.url.parse(uri) ?? return ""
+    if url.port is .Some(port) { "${url.host}:$port" } else { url.host }
+}
+
+/// `uri` with these query parameters set, in place of any it had by the same names.
+fn with_params(uri: str, set: [(str, str)]) -> str {
+    let url = std.url.parse(uri) ?? return uri.clone()
+    let params = http.Form.parse(url.query ?? "")
+    for (key, value) in set {
+        params.retain { p => p.0 != key }
+        params.push((key.clone(), value.clone()))
+    }
+    let bytes: [u8] = url.text
+    let end = std.bytes.find_byte2(bytes, 0, bytes.len(), '?', '#')
+    let out: str = url.text[0..end].clone()
+    let mark = "?"
+    for (key, value) in params {
+        out.push(mark)
+        std.url.encode_form(mut out, key)
+        out.push("=")
+        std.url.encode_form(mut out, value)
+        mark = "&"
+    }
+    if url.fragment is .Some(fragment) { out.push("#$fragment") }
+    out
+}

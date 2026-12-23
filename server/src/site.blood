@@ -1,0 +1,49 @@
+/// The site has one owner and no accounts. When ACCESS_KEY is set, the owner's app (the list of
+/// pages, their revisions and passwords, the agents) needs it: the browser gets a cookie by typing
+/// the key once at /api/login. Without a key the app is open, which is right on your own machine and
+/// nowhere else. The pages themselves are not behind it: each is public or has its own password
+/// (viewer.blood), and the owner's cookie opens every one.
+///
+/// Agents never use the access key. They connect through OAuth, or with a token made for them in
+/// the app, and each one gets only the tools it was given (agents.blood).
+namespace pages
+
+pub service Site {
+    /// PUBLIC_URL without a trailing slash: where people and agents reach the site.
+    fn url() -> str
+    /// The owner's key, empty when there is none.
+    fn access_key() -> str
+}
+
+pub layer Site.Of(url: str, access_key: str): Site {
+    fn url() -> str { url.clone() }
+    fn access_key() -> str { access_key.clone() }
+}
+
+const OWNER_COOKIE: str = "pages_key"
+
+fn is_https() -> bool needs { Site } { Site.url().starts_with("https://") }
+
+fn key_matches(given: str) -> bool needs { Site } {
+    let key = Site.access_key()
+    key.is_empty() || std.crypto.ct_eq(std.crypto.sha256(given), std.crypto.sha256(key))
+}
+
+/// Whether the request comes from the owner's browser: it carries the key's cookie, or there is no key.
+fn is_owner(req: http.Request) -> bool needs { Site } {
+    key_matches(cookie(req, OWNER_COOKIE) ?? "")
+}
+
+fn cookie(req: http.Request, name: str) -> Option<str> {
+    let header = req.header("cookie") ?? return .None
+    let raw = http.Cookie.get(header, name) ?? return .None
+    .Some(percent_decoded(raw))
+}
+
+/// A `Set-Cookie` value only the server can read back, for `path` and what is under it.
+fn new_cookie(name: str, value: str, path: str, days: u64) -> str needs { Site } {
+    let encoded: str = ""
+    std.url.encode_component(mut encoded, value)
+    let secure = if is_https() { "; Secure" } else { "" }
+    "$name=$encoded; Max-Age=${days * 86_400}; Path=$path; HttpOnly$secure; SameSite=Lax"
+}

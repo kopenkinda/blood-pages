@@ -1,0 +1,89 @@
+namespace pages
+
+test "a password hashed by the Node server still opens its page" {
+    let stored = "000102030405060708090a0b0c0d0e0f:857bbd4f11e50ea256ca90a3da859db54b6507010b86007db705d8313eb8ed94"
+    assert password_matches("hunter22 é", stored)
+    assert !password_matches("hunter22", stored)
+    assert !password_matches("hunter22 é", "not a hash")
+}
+
+// Who can read a page and which version they see hang on these rules, so they run against a real (in-memory) database.
+
+fn put(slug: str, html: str, password: Password = .Keep, replace: bool = false) -> Published
+    needs { sql.Db, Memory, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno }
+{
+    publish(Publish { slug: slug.clone(), title: .None, note: .None, password: password.clone(), by: "Claude", replace }, html)?
+}
+
+fn html_of(slug: str, number: Option<i64>) -> str needs { sql.Db } fails { sql.Error } {
+    let found = document(slug, number)? ?? return "(none)"
+    found.html
+}
+
+/// The page's password hash, or "" for a public page.
+fn hash_of(slug: str) -> str needs { sql.Db } fails { sql.Error } {
+    let lock = lock_of(slug)? ?? return "(no page)"
+    lock.hash ?? ""
+}
+
+test "republishing adds a revision, keeps the earlier ones, and a retry of the same document adds nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, Memory.Live(0) } {
+        prepare_db()?
+        let _ = put("plan", "<title>Plan</title>one")?
+        let second = put("plan", "two")?
+        assert second.revision.number == 2
+        assert second.page.title == "Plan"
+        assert put("plan", "two")?.unchanged
+        assert html_of("plan", .None)? == "two"
+        assert html_of("plan", .Some(1))? == "<title>Plan</title>one"
+        assert [r.number for r in revisions_of("plan")?] == [2, 1]
+    }
+}
+
+test "a password opens only its page, and changing or removing it ends what it opened" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, Memory.Live(0) } {
+        prepare_db()?
+        prepare_cookie_secret()?
+        let _ = put("secret", "a", .Set("hunter22"))?
+        let _ = put("other", "b", .Set("hunter22"))?
+        assert unlock("secret", "wrong")? is .None
+        let cookie = unlock("secret", "hunter22")?
+        assert cookie is .Some(_)
+        assert opens("secret", hash_of("secret")?, cookie)?
+        assert !opens("other", hash_of("other")?, cookie)?
+        // Republishing without a password keeps the page protected.
+        let _ = put("secret", "a2")?
+        assert opens("secret", hash_of("secret")?, cookie)?
+        let _ = set_password("secret", .Some("new-password"))?
+        assert !opens("secret", hash_of("secret")?, cookie)?
+        let _ = set_password("secret", .None)?
+        assert hash_of("secret")?.is_empty()
+    }
+}
+
+test "a force push overwrites only the latest revision, keeping its number" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, Memory.Live(0) } {
+        prepare_db()?
+        let _ = put("oops", "fine")?
+        let _ = put("oops", "the secret")?
+        assert put("oops", "redacted", .Keep, true)?.revision.number == 2
+        assert [r.number for r in revisions_of("oops")?] == [2, 1]
+        assert html_of("oops", .Some(2))? == "redacted"
+        assert html_of("oops", .Some(1))? == "fine"
+    }
+}
+
+test "the remembered list of pages follows every change to them" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, Memory.Live(0) } {
+        prepare_db()?
+        let _ = put("plan", "<title>One</title>")?
+        assert all_pages()?[0].title == "One"
+        let _ = put("plan", "<title>Two</title>")?
+        assert all_pages()?[0].title == "Two"
+        let _ = set_password("plan", .Some("hunter22"))?
+        assert all_pages()?[0].protected
+        let _ = remove_page("plan")?
+        assert all_pages()?.is_empty()
+    }
+}

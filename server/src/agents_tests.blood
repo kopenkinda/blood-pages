@@ -1,0 +1,116 @@
+namespace pages
+
+// An agent's access to real data hangs on these rules, so they run against a real (in-memory) database.
+
+const APP: str = "https://claude.example/callback"
+const VERIFIER: str = "a-verifier-long-enough-to-be-a-real-pkce-verifier-1234567890"
+
+struct Connected { client: str, code: str }
+
+/// Registers an app and has the user approve `tools` on the consent screen.
+fn connect(tools: Vec<str>) -> Connected
+    needs { sql.Db, Site, Memory, http.Client, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno, Rejected, std.json.Bad, std.NotFound }
+{
+    let answer = register(.Some(std.json.Value.parse("{\"client_name\":\"Claude\",\"redirect_uris\":[\"$APP\"]}")?))?
+    let client = std.json.Value.parse(answer.body)?.get("client_id")?.as_str() ?? ""
+    let back = decide(request_from(client, APP), true, tools)?
+    let query = http.Form.parse(back[(back.find("?") ?? 0) + 1..])
+    assert http.Form.get_cloned(query, "state") == .Some("s1")
+    Connected { client, code: http.Form.get_cloned(query, "code") ?? "" }
+}
+
+fn request_from(client: str, address: str) -> ConnectParams {
+    ConnectParams { client_id: client.clone(), redirect_uri: address.clone(), response_type: "code", code_challenge: std.enc.base64_str(std.crypto.sha256(VERIFIER), .UrlNoPad), code_challenge_method: .Some("S256"), state: .Some("s1") }
+}
+
+fn trade(c: Connected, client: str, address: str, verifier: str) -> Answer needs { sql.Db, Memory, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    exchange([("grant_type", "authorization_code"), ("code", c.code.clone()), ("client_id", client.clone()), ("redirect_uri", address.clone()), ("code_verifier", verifier.clone())])?
+}
+
+fn refresh(token: str) -> Answer needs { sql.Db, Memory, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    exchange([("grant_type", "refresh_token"), ("refresh_token", token.clone())])?
+}
+
+fn field(answer: Answer, name: str) -> str fails { std.json.Bad, std.NotFound } {
+    std.json.Value.parse(answer.body)?.get(name)?.as_str() ?? ""
+}
+
+fn tools_with(token: str) -> Option<Vec<str>> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let agent = authenticate(token)? ?? return .None
+    .Some(agent.tools)
+}
+
+test "an approved app gets tokens that carry exactly the tools the user picked, and only once per code" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, Site.Of("https://pages.example", "test"), Memory.Live(0), http.Client.Stub(.empty()) } {
+        prepare_db()?
+        let c = connect(["list_pages", "get_page"])?
+        let answer = trade(c, c.client, APP, VERIFIER)?
+        assert answer.status == 200
+        assert tools_with(field(answer, "access_token")?)? == .Some(["list_pages", "get_page"])
+        assert trade(c, c.client, APP, VERIFIER)?.status == 400
+    }
+}
+
+test "a code is refused with the wrong verifier, to another address, or for another app" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, Site.Of("https://pages.example", "test"), Memory.Live(0), http.Client.Stub(.empty()) } {
+        prepare_db()?
+        let a = connect(["list_pages"])?
+        assert field(trade(a, a.client, APP, "not-the-verifier")?, "error")? == "invalid_grant"
+        let b = connect(["list_pages"])?
+        assert field(trade(b, b.client, "https://evil.example/cb", VERIFIER)?, "error")? == "invalid_grant"
+        let c = connect(["list_pages"])?
+        assert field(trade(c, "someone-else", APP, VERIFIER)?, "error")? == "invalid_grant"
+    }
+}
+
+test "the consent screen refuses an address the app did not register" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, Site.Of("https://pages.example", "test"), Memory.Live(0), http.Client.Stub(.empty()) } {
+        prepare_db()?
+        let c = connect([])?
+        let refused = try { let _ = check_request(request_from(c.client, "https://evil.example/cb"))?; false } catch { Rejected { .. } => true, _ => ? }
+        assert refused
+    }
+}
+
+test "an app on the user's machine may come back on any port, and nothing else may vary" {
+    let registered: Vec<str> = ["http://localhost/callback", "https://claude.ai/api/mcp/auth_callback"]
+    assert redirect_allowed(registered, "http://localhost:53682/callback")
+    assert !redirect_allowed(registered, "http://localhost:53682/other")
+    assert !redirect_allowed(registered, "https://claude.ai:8443/api/mcp/auth_callback")
+    assert !redirect_allowed(registered, "http://evil.example:80/callback")
+}
+
+test "an app's description is never fetched from this machine or the home network" {
+    for host in ["localhost", "127.0.0.1", "192.168.1.1", "[::1]", "nas", "nas.local", "router.lan", "db.internal"] { assert !is_public_name(host) }
+    assert is_public_name("claude.ai")
+}
+
+test "changing an agent's tools or disconnecting it holds on its next request, with the same token" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, Site.Of("https://pages.example", "test"), Memory.Live(0), http.Client.Stub(.empty()) } {
+        prepare_db()?
+        let c = connect(["list_pages"])?
+        let answer = trade(c, c.client, APP, VERIFIER)?
+        let access = field(answer, "access_token")?
+        let id: str = all_agents()?[0].id.clone()
+        let _ = change_agent(id, .None, .Some(["list_pages", "publish_page"]))?
+        assert tools_with(access)? == .Some(["list_pages", "publish_page"])
+        remove_agent(id)?
+        assert tools_with(access)? is .None
+        assert refresh(field(answer, "refresh_token")?)?.status == 400
+    }
+}
+
+test "a used refresh token stops working half a minute later, and is never accepted as an access token" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, Site.Of("https://pages.example", "test"), Memory.Live(0), http.Client.Stub(.empty()) } {
+        prepare_db()?
+        let c = connect(["list_pages"])?
+        let token = field(trade(c, c.client, APP, VERIFIER)?, "refresh_token")?
+        assert tools_with(token)? is .None
+        let again = refresh(token)?
+        assert again.status == 200
+        assert tools_with(field(again, "access_token")?)? is .Some(_)
+        std.sys.Clock.Test.advance(std.time.seconds(31))
+        assert refresh(token)?.status == 400
+    }
+}
