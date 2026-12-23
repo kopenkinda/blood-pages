@@ -9,10 +9,12 @@ import { router } from "@/router"
 
 /**
  * One origin, one unlock. The router starts at once: the first request that answers 401 covers the
- * page with the lock screen, and unlocking loads the routes again underneath.
+ * page with the lock screen, and unlocking starts the screens afresh underneath, so each asks again for
+ * what it was refused.
  */
 export default function App() {
   const [locked, setLocked] = useState(false)
+  const [unlocks, setUnlocks] = useState(0)
   useEffect(() => {
     const lock = () => setLocked(true)
     addEventListener(LOCKED, lock)
@@ -20,12 +22,13 @@ export default function App() {
   }, [])
   const unlocked = () => {
     setLocked(false)
+    setUnlocks((n) => n + 1)
     void router.invalidate()
   }
   return (
     <>
       <div inert={locked}>
-        <RouterProvider router={router} />
+        <RouterProvider key={unlocks} router={router} />
       </div>
       {locked && (
         <div className="fixed inset-0 z-50 overflow-auto bg-background">
