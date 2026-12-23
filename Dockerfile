@@ -9,10 +9,9 @@ COPY . .
 RUN pnpm lint && pnpm typecheck && pnpm build
 
 FROM debian:trixie-slim AS server
-ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld
 # The same version as `toolchain` in server/package.blood, by its checksum: change them together.
-RUN case "$TARGETARCH" in \
+RUN case "$(dpkg --print-architecture)" in \
     amd64) arch=x86_64 sum=84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7 ;; \
     arm64) arch=arm64 sum=0a743a752bc9577bb88f3b4a73ca159025f5397d893754c868adaec1799b280c ;; \
   esac \
