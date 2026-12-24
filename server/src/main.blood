@@ -38,8 +38,8 @@ priv fn add(mut b: http.RouterBuilder, methods: [http.Method], path: str, route:
 
 /// More than MAX_HTML, since a document inside JSON grows with every escape.
 const MAX_MCP_BODY: u64 = 32_000_000
-/// More than MAX_HTML, so a file a little too big is told so.
-const MAX_UPLOAD_BODY: u64 = 8_000_000
+/// More than MAX_FOLDER, so a zip a little too big is told so.
+const MAX_UPLOAD_BODY: u64 = 22_000_000
 
 layer Server: http.Exchange needs { sql.Db, Site, Memory, http.Client, App, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -100,7 +100,7 @@ priv fn head_refusal(req: http.Request) -> Option<http.Response> needs { sql.Db,
         .OauthRegister | .OauthToken => if req.head.content_length > MAX_OAUTH_BODY { .Some(oauth_too_large()) } else { .None }
         .Mcp => mcp_caller(req)?.err()
         .Upload => {
-            if req.head.content_length > MAX_HTML { return .Some(json_reply(413, "{\"error\":\"The file must be at most $MAX_HTML bytes.\"}")) }
+            if req.head.content_length > MAX_FOLDER { return .Some(json_reply(413, "{\"error\":\"The upload must be at most $MAX_FOLDER bytes.\"}")) }
             if Memory.has_upload(sha256_hex(req.param(0) ?? "")) { return .None }
             .Some(upload_reply(unknown_upload()))
         }

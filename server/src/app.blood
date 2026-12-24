@@ -63,7 +63,7 @@ priv fn hex(n: u64) -> str {
     std.text.from_utf8_lossy(digits)
 }
 
-priv fn content_type_of(path: str) -> str {
+fn content_type_of(path: str) -> str {
     let known = std.mime.from_path(path) ?? "application/octet-stream"
     if known.starts_with("text/") { "$known; charset=utf-8" } else { known }
 }
@@ -100,7 +100,7 @@ priv fn plain_path(path: str) -> Option<str> {
 }
 
 /// Answers with a file, the part of it that was asked for, or word that the browser's copy still holds (RFC 9110, 13 and 14).
-priv fn file_reply(file: AppFile, cache: str, req: http.Request) -> http.Response {
+fn file_reply(file: AppFile, cache: str, req: http.Request) -> http.Response {
     let modified: str = std.time.format_civil(std.time.utc(file.modified), "%a, %d %b %Y %H:%M:%S GMT")
     let known = "Cache-Control: $cache\r\nETag: ${file.etag}\r\nLast-Modified: $modified\r\n"
     if is_refused(file, req) { return http.Response.empty(412) }

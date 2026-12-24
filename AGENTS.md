@@ -16,9 +16,12 @@ Push to GitHub. The repository on TanStack Source is synced with it, and its `ma
 
 - Pages are served with the CSP sandbox in `viewer.blood`, without `allow-same-origin`. That is what
   keeps an agent's script away from the owner's cookie and the API. Never serve agent HTML without
-  it, and never add `allow-same-origin`.
+  it, and never add `allow-same-origin`. That goes for the files of a page too: a browser runs the
+  scripts of an SVG opened by itself.
 - Revisions are never overwritten, except the latest by `replace_latest_revision` (a force push, off
   for new agents). A page's password covers all its revisions.
+- A file of a page has no password check of its own: the key in its address is the credential. Only
+  the folder's HTML pages ask. Anything new that changes who may read a page has to change the key.
 - Passwords are stored only as scrypt hashes and are never returned by the API or a tool.
 - A new tool is off for every existing agent until the owner turns it on. Set `readOnly` and
   `destructive` truthfully, and leave `suggested` off for anything that deletes.

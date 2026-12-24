@@ -18,6 +18,10 @@ const SANDBOX: str = "sandbox allow-scripts allow-forms allow-popups allow-popup
 const OWN: str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'self'"
 const HTML: str = "text/html; charset=utf-8"
 
+/// Goes with the <base> of a page that has files, which makes its relative addresses lead to them. A
+/// <base> also turns a link to "#section" into one to another address, so this keeps those on the page.
+const SECTIONS: str = r##"<script>addEventListener("click",(e)=>{const a=e.target.closest?.("a[href^='#']");if(!a||e.defaultPrevented||e.button||e.metaKey||e.ctrlKey||e.shiftKey)return;e.preventDefault();location.href=location.href.split("#")[0]+a.getAttribute("href")})</script>"##
+
 /// Where STORAGE goes, first in the document: after <head>, else after the doctype (before it, the
 /// page would render in quirks mode), else at the start.
 priv fn storage_at(html: str) -> u64 {
@@ -34,11 +38,16 @@ priv fn storage_at(html: str) -> u64 {
     tag_end(html, doctype) ?? 0
 }
 
-priv fn with_storage(html: str) -> str {
+/// `html` as it is served, with its relative addresses leading to `files` unless that is "".
+priv fn served(html: str, files: str) -> str {
     let at = storage_at(html)
-    let out = std.text.with_capacity(html.len() + STORAGE.len())
+    let out = std.text.with_capacity(html.len() + STORAGE.len() + SECTIONS.len() + 200)
     out.push(html[0..at])
     out.push(STORAGE)
+    if !files.is_empty() {
+        out.push("<base href=\"$files\">")
+        out.push(SECTIONS)
+    }
     out.push(html[at..])
     out
 }
@@ -105,16 +114,20 @@ enum Which {
     Latest,
     Numbered(i64),
     Revisions,
+    /// A file next to a numbered one.
+    File(i64),
 }
 
-/// Only /p/<slug>, /p/<slug>/<number> and /p/<slug>/revisions; a trailing slash is the same address.
+/// /p/<slug>, /p/<slug>/<number>, /p/<slug>/revisions, and /p/<slug>/<number>/<key>/<path> for a file.
+/// A trailing slash is the same address.
 priv fn which_of(parts: Vec<str>) -> Option<Which> {
-    if parts.len() > 2 && !(parts.len() == 3 && parts[2].is_empty()) { return .None }
+    let has_more = parts.len() > 3 || (parts.len() == 3 && !parts[2].is_empty())
     let which: str = if parts.len() > 1 { parts[1].clone() } else { "" }
     if which.is_empty() { return .Some(.Latest) }
-    if which == "revisions" { return .Some(.Revisions) }
+    if which == "revisions" { return if has_more { .None } else { .Some(.Revisions) } }
     if which.byte(0) < '1' || which.byte(0) > '9' { return .None }
-    .Some(.Numbered(std.num.parse_i64(which) ?? return .None))
+    let number = std.num.parse_i64(which) ?? return .None
+    .Some(if has_more { .File(number) } else { .Numbered(number) })
 }
 
 /// Answers a GET or a POST under /p/; `asked` is what follows it, which may still have "." and ".." steps.
@@ -130,6 +143,10 @@ fn view_page(req: http.Request, asked: str) -> http.Response needs { sql.Db, Sit
     let which = which_of(parts) ?? return missing()
     let lock = lock_of(slug)? ?? return missing()
 
+    let file: Option<SentFile> = if which is .File(n) { .Some(asked_file(slug, n, lock.hash, parts)? ?? return missing()) } else { .None }
+    // A page in the folder asks for the password like any page. For what a page loads, the key is enough.
+    if file is .Some(f) && !f.is_page { return file_answer(f, lock.hash, req) }
+
     if lock.hash is .Some(hash) && !is_owner(req) && !opens(slug, hash, cookie(req, "page_$slug"))? {
         if !(req.method() is .Post) { return password_form("") }
         if Memory.is_locked(slug, now_ms()) { return password_form("Too many wrong passwords. Try again in a few minutes.") }
@@ -144,18 +161,58 @@ fn view_page(req: http.Request, asked: str) -> http.Response needs { sql.Db, Sit
             .with_header("Set-Cookie", new_cookie("page_$slug", value, "/p/$slug", 30))
     }
 
+    if file is .Some(f) { return page_answer(served(std.text.from_utf8_lossy(f.content), ""), lock.hash) }
     let number: Option<i64> = match which {
         .Revisions => return revision_list(slug, revisions_of(slug)?)
         .Numbered(n) => .Some(n)
-        .Latest => .None
+        .File(_) | .Latest => .None
     }
     let found = document(slug, number)? ?? return missing()
+    page_answer(served(found.html, files_address(slug, found.number, found.created_at, lock.hash)?), lock.hash)
+}
+
+/// Every page an agent wrote goes out through here, in its sandbox.
+priv fn page_answer(html: str, hash: Option<str>) -> http.Response {
     // A protected page is never kept by a shared cache, and a public one is checked again each time, since a new revision can come at any moment.
-    let cache = if lock.hash is .Some(_) { "private, no-store" } else { "no-cache" }
+    let cache = if hash is .Some(_) { "private, no-store" } else { "no-cache" }
     http.Response {
         status: 200,
         content_type: HTML,
         headers: "Content-Security-Policy: $SANDBOX\r\nCache-Control: $cache\r\nX-Content-Type-Options: nosniff\r\nX-Robots-Tag: noindex\r\n",
-        body: .Text(with_storage(found.html)),
+        body: .Text(html.clone()),
     }
+}
+
+struct SentFile { path: str, content: Vec<u8>, published_at: i64, is_page: bool }
+
+/// The file an address names, when its key is right. `parts` are the slug, the number, the key and the path.
+priv fn asked_file(slug: str, number: i64, hash: Option<str>, parts: Vec<str>) -> Option<SentFile> needs { sql.Db } fails { sql.Error } {
+    let published_at = sql"SELECT createdAt FROM revision WHERE slug = $slug AND number = $number".scalar_opt<i64>()? ?? return .None
+    if !std.crypto.ct_eq(parts[2], files_key(slug, number, published_at, hash)?) { return .None }
+    let path = percent_decoded(std.text.join(parts.slice(3, parts.len()), "/"))
+    if path.is_empty() || path.ends_with("/") { path.push("index.html") }
+    let content: Vec<u8> = if path == "index.html" {
+        let found = document(slug, .Some(number))? ?? return .None
+        std.bytes.of_str(found.html)
+    } else {
+        content_of(slug, number, path)? ?? return .None
+    }
+    let is_page = content_type_of(path).starts_with("text/html")
+    .Some(SentFile { path, content, published_at, is_page })
+}
+
+/// Answers with something a page loads. It is sandboxed too, since a browser runs scripts in an SVG
+/// opened by itself. Any origin may read it, since a sandboxed page is none, and the key is what lets it in.
+priv fn file_answer(f: SentFile, hash: Option<str>, req: http.Request) -> http.Response {
+    let file = AppFile {
+        content_type: content_type_of(f.path),
+        etag: "\"${std.enc.hex_32(std.crypto.sha256(f.content))[0..16]}\"",
+        modified: std.time.Timestamp { ns: f.published_at * 1_000_000 },
+        content: f.content.clone(),
+    }
+    // The key changes with the content, so an address never means anything else.
+    let who = if hash is .Some(_) { "private" } else { "public" }
+    let answer = file_reply(file, "$who, max-age=31536000, immutable", req)
+    answer.headers.push("Content-Security-Policy: $SANDBOX\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: *\r\nX-Robots-Tag: noindex\r\n")
+    answer
 }

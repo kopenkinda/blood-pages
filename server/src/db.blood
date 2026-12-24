@@ -1,5 +1,5 @@
-/// The one SQLite file every part of pages keeps its tables in. The tables are the ones the Node
-/// server made, so its database opens unchanged.
+/// The one SQLite file every part of pages keeps its tables in. All but the two for
+/// files are the ones the Node server made, so its database opens unchanged.
 namespace pages
 
 const SCHEMA: str = """
@@ -7,6 +7,8 @@ const SCHEMA: str = """
     CREATE TABLE IF NOT EXISTS page (slug TEXT PRIMARY KEY, passwordHash TEXT, createdAt INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS revision (slug TEXT NOT NULL, number INTEGER NOT NULL, title TEXT NOT NULL, note TEXT NOT NULL, by TEXT NOT NULL,
       html TEXT NOT NULL, createdAt INTEGER NOT NULL, PRIMARY KEY (slug, number));
+    CREATE TABLE IF NOT EXISTS file (slug TEXT NOT NULL, number INTEGER NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY (slug, number, path));
+    CREATE TABLE IF NOT EXISTS file_content (sha256 TEXT PRIMARY KEY, content BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS oauth_client (id TEXT PRIMARY KEY, name TEXT NOT NULL, redirectUris TEXT NOT NULL, createdAt INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent (id TEXT PRIMARY KEY, name TEXT NOT NULL, clientId TEXT UNIQUE, host TEXT, tools TEXT NOT NULL, createdAt INTEGER NOT NULL, lastUsedAt INTEGER);
     CREATE TABLE IF NOT EXISTS agent_token (hash TEXT PRIMARY KEY, agentId TEXT NOT NULL, kind TEXT NOT NULL, expiresAt INTEGER);
@@ -18,7 +20,7 @@ fn prepare_db() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     sql.exec_script(SCHEMA)?
 }
 
-/// Small JSON texts by key, for what is one of a kind: "cookieSecret" signs page cookies, and
+/// Small JSON texts by key, for what is one of a kind: "cookieSecret" signs page cookies and file addresses, and
 /// "mcp:tools" is the fingerprint of the tools the last run offered.
 fn kv_get(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
     let stored = sql"SELECT value FROM kv WHERE key = $key".scalar_opt<str>()? ?? return .None

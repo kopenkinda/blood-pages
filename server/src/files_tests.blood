@@ -1,0 +1,86 @@
+namespace pages
+
+fn zipped(files: [(str, str)]) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    for (path, content) in files { archive.put(path, content, .Deflated)? }
+    zip.Archive.to_bytes(archive)
+}
+
+fn refusal_of(raw: [u8]) -> str {
+    try {
+        let _ = open_folder(raw)?
+        "(taken)"
+    } catch { Refused { message } => message.clone() }
+}
+
+test "a zipped folder is read from where its index.html is, without its hidden files" {
+    let flat = open_folder(zipped([("img/b c.png", "png"), ("index.html", "<p>hi"), (".env", "KEY=1"), (".git/config", "x"), ("__MACOSX/._index.html", "x")])?)?
+    assert flat.html == "<p>hi"
+    assert [f.path.clone() for f in flat.files] == ["img/b c.png"]
+    let wrapped = open_folder(zipped([("site/index.html", "<p>hi"), ("site/a.css", "a")])?)?
+    assert [f.path.clone() for f in wrapped.files] == ["a.css"]
+
+    assert refusal_of(zipped([("page.html", "x")])?) == "The folder needs an index.html at its top."
+    assert refusal_of(zipped([("index.html", "x"), ("../up.css", "x")])?) == "(taken)"
+    assert refusal_of(zipped([("index.html", "x"), ("big", "0".repeat(20_000_001))])?).starts_with("The folder must be at most")
+    assert refusal_of(b"PK\x03\x04 not a zip") == "The zip could not be read."
+}
+
+fn paths_of(slug: str, number: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } { [f.path.clone() for f in files_of(slug, number)?] }
+
+fn put_folder(html: str, files: [(str, str)], replace: bool = false) -> Published
+    needs { sql.Db, Memory, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno }
+{
+    let sent = [FolderFile { path: f.0.clone(), content: std.bytes.of_str(f.1) } for f in files]
+    publish(Publish { slug: "trip", title: .None, note: .None, password: .Keep, by: "Claude", replace }, html, .Some(sent))?
+}
+
+test "files stay with their revision, are kept when only the HTML changes, and are gone once taken back" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, Memory.Live(0) } {
+        prepare_db()?
+        let _ = put_folder("one", [("a.css", "red"), ("photo.jpg", "private")])?
+        assert put_folder("one", [("a.css", "red"), ("photo.jpg", "private")])?.unchanged
+        assert !put_folder("one", [("a.css", "blue"), ("photo.jpg", "private")])?.unchanged
+
+        // Edited by its HTML alone, as after a get_page.
+        let _ = put("trip", "two")?
+        assert paths_of("trip", 3)? == ["a.css", "photo.jpg"]
+        assert content_of("trip", 1, "a.css")? == .Some(std.bytes.of_str("red"))
+        assert content_of("trip", 3, "a.css")? == .Some(std.bytes.of_str("blue"))
+
+        let _ = put_folder("three", [("secret.txt", "oops")])?
+        let _ = put_folder("three", [], true)?
+        assert paths_of("trip", 4)?.is_empty()
+        assert sql"SELECT count(*) FROM file_content".scalar<i64>()? == 3
+        let _ = remove_page("trip")?
+        assert sql"SELECT count(*) FROM file_content".scalar<i64>()? == 0
+    }
+}
+
+test "a protected page's files open only with the key, which ends with the password" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, sql.sqlite.Memory, Site.Of("https://pages.example", "key"), App.In("/nowhere"), std.sys.MemFs, Memory.Live(0), http.Client.Stub(.empty()), Server } {
+        prepare_db()?
+        prepare_cookie_secret()?
+        let _ = put_folder("<img src=a.svg>", [("a.svg", "<svg/>"), ("more.html", "<p>more")])?
+        let _ = set_password("trip", .Some("hunter22"))?
+        let server = http.TestServer.new()?
+        let page = server.call(http.TestReq.get("/p/trip").header("Cookie", "pages_key=key")).body_text()?
+        let from = page.find("<base href=\"")? + 12
+        let address: str = page[from..page.find_from("\"", from)?].clone()
+
+        let image = server.get("${address}a.svg")
+        assert image.status == 200
+        // Opened by itself, an SVG runs its scripts, so it needs the sandbox as much as a page.
+        assert (image.header("Content-Security-Policy") ?? "").starts_with("sandbox ")
+        assert server.get("/p/trip/1/wrong/a.svg").status == 404
+        assert server.get("${address}none.png").status == 404
+        // Another page of the folder is a page: it asks a visitor for the password.
+        assert server.get("${address}more.html").status == 401
+        assert server.get("${address}index.html").status == 401
+        assert server.get("/p/trip").body_text()?.contains("protected")
+
+        let _ = set_password("trip", .Some("another-one"))?
+        assert server.get("${address}a.svg").status == 404
+    }
+}

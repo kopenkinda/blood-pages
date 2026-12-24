@@ -1,0 +1,117 @@
+/// The files next to a page's document: images, styles, scripts, and other pages it links to. An agent
+/// sends them as a zip of a folder with an index.html at its top, which is the document itself.
+///
+/// They belong to a revision, and are served under /p/<slug>/<number>/<key>/. The sandbox around a page
+/// also keeps the browser from sending cookies with what the page loads, so a protected page's images
+/// cannot be let in by the visitor's cookie. The key in the address does it instead: it signs the
+/// revision and the page's password hash, so it stops working when the password or the revision changes.
+namespace pages
+
+/// What a folder may hold, unpacked. Enough for a page of photos, and a mistake cannot fill the disk.
+const MAX_FOLDER: u64 = 20_000_000
+const MAX_FILES: u64 = 500
+
+/// A file of a revision. Its content is kept once, by its sha256, however many revisions have it.
+@derive(sql.Row, Eq)
+struct PageFile { path: str, sha256: str, bytes: i64 }
+
+struct FolderFile { path: str, content: Vec<u8> }
+
+struct Folder { html: str, files: Vec<FolderFile> }
+
+fn is_zip(file: [u8]) -> bool { file.len() > 4 && file[0] == 'P' && file[1] == 'K' && file[2] == 3 && file[3] == 4 }
+
+/// Unpacks what an agent sent. Hidden files are left out, so a .env or .git in the folder is never published.
+fn open_folder(raw: [u8]) -> Folder fails { Refused } {
+    let options = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(raw, options) catch { _ => fail Refused { message: "The zip could not be read." } }
+    let names: Vec<(str, u64)> = []
+    let total: u64 = 0
+    let entries = archive.entries()
+    for i in 0..entries.len() {
+        let name = entries[i].path.replace("\\", "/")
+        if name.ends_with("/") || is_hidden(name) { continue }
+        total += entries[i].uncompressed_size
+        names.push((name, i))
+    }
+    if total > MAX_FOLDER { fail Refused { message: "The folder must be at most $MAX_FOLDER bytes." } }
+    if names.len() > MAX_FILES { fail Refused { message: "The folder must have at most $MAX_FILES files." } }
+
+    let top = top_of(names) ?? fail Refused { message: "The folder needs an index.html at its top." }
+    let html: str = ""
+    let files: Vec<FolderFile> = []
+    for (name, i) in names {
+        let path: str = name[top.len()..].clone()
+        let content = archive.bytes_at(i, options) catch { _ => fail Refused { message: "$name in the zip is damaged." } }
+        if path == "index.html" { html = document_text(content, "index.html")? } else { files.push(FolderFile { path, content }) }
+    }
+    files.sort_by { a, b => a.path.cmp(b.path) }
+    Folder { html, files }
+}
+
+priv fn is_hidden(name: str) -> bool {
+    for step in name.split("/") {
+        if step.is_empty() || step.starts_with(".") || step == "__MACOSX" { return true }
+    }
+    false
+}
+
+/// Where index.html is: at the top, or in the one folder that holds everything, when the folder itself was zipped.
+priv fn top_of(names: Vec<(str, u64)>) -> Option<str> {
+    if names.any({ n => n.0 == "index.html" }) { return .Some("") }
+    let first: str = names.get_view(0)?.0.clone()
+    let folder: str = "${first.split("/")[0]}/"
+    for (name, _) in names {
+        if !name.starts_with(folder) { return .None }
+    }
+    if names.any({ n => n.0 == "${folder}index.html" }) { .Some(folder) } else { .None }
+}
+
+/// The text of a document an agent sent, called `name` when it is refused.
+fn document_text(content: [u8], name: str) -> str fails { Refused } {
+    if content.len() == 0 || content.len() > MAX_HTML { fail Refused { message: "$name must be between 1 byte and $MAX_HTML bytes." } }
+    std.text.from_utf8_slice(content) ?? fail Refused { message: "$name is not UTF-8 text." }
+}
+
+fn files_of(slug: str, number: i64) -> Vec<PageFile> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT path, sha256, bytes FROM file WHERE slug = $slug AND number = $number ORDER BY path".query_as<PageFile>()?
+}
+
+/// Keeps what is in `files` and gives the rows that name it.
+fn keep_content(files: Vec<FolderFile>) -> Vec<PageFile> needs { sql.Db } fails { sql.Error } {
+    let kept: Vec<PageFile> = []
+    for f in files {
+        let sha256 = std.enc.hex_32(std.crypto.sha256(f.content))
+        let _ = sql"INSERT OR IGNORE INTO file_content (sha256, content) VALUES ($sha256, ${f.content})".exec()?
+        kept.push(PageFile { path: f.path.clone(), sha256, bytes: f.content.len().to_i64() })
+    }
+    kept
+}
+
+/// Makes `files` the files of a revision, in place of any it had.
+fn set_files(slug: str, number: i64, files: Vec<PageFile>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM file WHERE slug = $slug AND number = $number".exec()?
+    for f in files {
+        let _ = sql"INSERT OR REPLACE INTO file (slug, number, path, sha256, bytes) VALUES ($slug, $number, ${f.path}, ${f.sha256}, ${f.bytes})".exec()?
+    }
+}
+
+/// Forgets content no revision has any more.
+fn drop_unused_content() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM file_content WHERE sha256 NOT IN (SELECT sha256 FROM file)".exec()?
+}
+
+/// The address a revision's files are under, or "" when it has none.
+fn files_address(slug: str, number: i64, published_at: i64, hash: Option<str>) -> str needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT 1 FROM file WHERE slug = $slug AND number = $number LIMIT 1".scalar_opt<i64>()? is .None { return "" }
+    "/p/$slug/$number/${files_key(slug, number, published_at, hash)?}/"
+}
+
+fn files_key(slug: str, number: i64, published_at: i64, hash: Option<str>) -> str needs { sql.Db } fails { sql.Error } {
+    // A page's cookie is signed with the same secret, over a text with one line break. This has four.
+    signed("files\n$slug\n$number\n$published_at\n${hash ?? ""}")?
+}
+
+fn content_of(slug: str, number: i64, path: str) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT c.content FROM file f JOIN file_content c ON c.sha256 = f.sha256 WHERE f.slug = $slug AND f.number = $number AND f.path = $path".scalar_opt<Vec<u8>>()?
+}

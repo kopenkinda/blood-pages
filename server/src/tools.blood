@@ -26,7 +26,7 @@ const INSTRUCTIONS: str = """
 
     Publishing to a slug that already exists adds a new revision: the address shows the newest one, and every earlier revision stays readable at its own address. To change a page, get_page it, edit the HTML, and publish it to the same slug with a note saying what changed.
 
-    To publish a file that is on disk, leave out `html`: the answer is a one-time upload address and a curl command that sends the file, so the document never has to pass through your context. Every publish and get_page answers with the document's sha256 and size in bytes, to compare with the local file.
+    To publish a file that is on disk, or a folder with an index.html and the images, CSS and JavaScript it uses, leave out `html`: the answer is a one-time upload address and a command that sends it, so nothing has to pass through your context. Publishing only `html` later keeps the page's files; sending a folder replaces them all. Every publish and get_page answers with the document's sha256 and size in bytes, to compare with the local file.
 
     A page is public unless it has a password. Protect anything personal or private. Pass password "generate" to have the server make a strong one, returned once in the answer, and tell the user the password: it is stored only as a hash and cannot be read back.
 
@@ -34,10 +34,10 @@ const INSTRUCTIONS: str = """
     """
 
 /// Said in both publishing tools' own descriptions, since an agent's app may show those and not the arguments'.
-const FROM_DISK: str = r#"For a file on disk, leave out html: the answer is a one-time upload address and a curl command that sends the file, so the document never passes through your context. The answer gives the stored document's sha256 and size in bytes, to compare with the file. Password "generate" makes a strong password and returns it once."#
+const FROM_DISK: str = r#"For a file or a folder on disk, leave out html: the answer is a one-time upload address and a command that sends it, so it never passes through your context. A folder can hold images, CSS, JavaScript and more pages next to its index.html, linked with relative addresses. A page keeps its files when only its html is published again. The answer gives the stored document's sha256 and size in bytes, to compare with the file. Password "generate" makes a strong password and returns it once."#
 
 const SLUG_PROPERTY: str = r#""slug":{"type":"string","maxLength":80,"pattern":"^[a-z0-9]+(?:-[a-z0-9]+)*$","description":"The page's address: /p/<slug>. Lowercase letters, digits and single hyphens, such as trip-plan-2027"}"#
-const PUBLISH_PROPERTIES: str = r#","html":{"description":"The whole document as one self-contained HTML file: CSS and JavaScript inline, images as data: URLs or absolute https addresses. Scripts run in a sandbox without cookies or requests to this site; localStorage works but is forgotten when the page reloads. Leave it out to publish a file from disk instead: the answer is then a one-time upload address, and sending the file there publishes it with the other arguments given here","type":"string","minLength":1,"maxLength":5000000},"title":{"description":"Shown in lists of pages. Defaults to the document's <title>, then to the page's current title","type":"string","maxLength":200},"note":{"description":"What this revision changed, in a short line, like a commit message","type":"string","maxLength":500},"password":{"description":"A password visitors must type to read the page and its revisions, or \"generate\" for the server to make one and return it once. null makes the page public. Leave it out to keep the page as it is; a new page is then public","anyOf":[{"type":"string","minLength":4,"maxLength":200},{"type":"null"}]}"#
+const PUBLISH_PROPERTIES: str = r#","html":{"description":"The whole document as one self-contained HTML file: CSS and JavaScript inline, images as data: URLs or absolute https addresses, or relative addresses of files the page already has from a folder. Scripts run in a sandbox without cookies or requests to this site; localStorage works but is forgotten when the page reloads. Leave it out to publish a file or a folder from disk instead: the answer is then a one-time upload address, and sending it there publishes it with the other arguments given here","type":"string","minLength":1,"maxLength":5000000},"title":{"description":"Shown in lists of pages. Defaults to the document's <title>, then to the page's current title","type":"string","maxLength":200},"note":{"description":"What this revision changed, in a short line, like a commit message","type":"string","maxLength":500},"password":{"description":"A password visitors must type to read the page and its revisions, or \"generate\" for the server to make one and return it once. null makes the page public. Leave it out to keep the page as it is; a new page is then public","anyOf":[{"type":"string","minLength":4,"maxLength":200},{"type":"null"}]}"#
 const PASSWORD_PROPERTY: str = r#","password":{"anyOf":[{"type":"string","minLength":4,"maxLength":200},{"type":"null"}],"description":"The new password, \"generate\" for the server to make one and return it once, or null to make the page public"}"#
 const REVISION_PROPERTIES: str = r#","revision":{"description":"Which revision, from list_revisions. Defaults to the latest","type":"integer","minimum":1,"maximum":9007199254740991},"include_html":{"description":"False to get only the details, with the document's sha256 and size. Defaults to true","type":"boolean"}"#
 
@@ -80,7 +80,7 @@ fn catalog() -> Vec<Tool> {
         Tool {
             name: "get_page",
             title: "Read a page",
-            description: "A page's details and HTML: the latest revision, or an earlier one by number. Use it before republishing a page to change it. To check a page against a local file, leave the HTML out and compare the sha256.",
+            description: "A page's details and HTML: the latest revision, or an earlier one by number. Use it before republishing a page to change it. To check a page against a local file, leave the HTML out and compare the sha256. For a page with files it lists them, and filesUrl with a file's path after it downloads one.",
             properties: "$SLUG_PROPERTY$REVISION_PROPERTIES",
             required: slug.clone(),
             read_only: true, destructive: false, suggested: true,
@@ -267,7 +267,7 @@ priv fn publish_or_ask(move p: Publish, html: Option<str>) -> str
     fails { Refused, sql.Error, std.os.Errno }
 {
     let made = make_if_asked(mut p.password)?
-    if html is .Some(document) { return publish_document(p, document, made)? }
+    if html is .Some(document) { return publish_document(p, document, .None, made)? }
     let token = secret(24)?
     let expires_at = now_ms() + UPLOAD_TTL
     if !Memory.keep_upload(sha256_hex(token), Upload { publish: move p, expires_at }, now_ms()) {
@@ -278,21 +278,24 @@ priv fn publish_or_ask(move p: Publish, html: Option<str>) -> str
     w.begin_object()
     w.field_str("uploadUrl", address)
     w.field_str("command", "curl -sS --fail-with-body -T <file> $address")
+    w.field_str("folderCommand", "(cd <folder> && zip -qr - .) | curl -sS --fail-with-body -T - $address")
     w.field_str("expiresAt", iso(expires_at))
-    w.field_str("note", "Send the file with a PUT (the command above, with the file's path). The answer is the published page, as publish_page gives it. The address works once.")
+    w.field_str("note", "Send one HTML file with command, or a folder with folderCommand, with its path filled in. A folder needs an index.html at its top, and is at most 20 MB. The answer is the published page, as publish_page gives it. The address works once.")
     if made is .Some(password) { w.field_str("password", password) }
     w.end_object()
     w.finish()
 }
 
-fn publish_document(p: Publish, html: str, made: Option<str>) -> str needs { sql.Db, Site, Memory, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
-    let done = publish(p, html)?
+fn publish_document(p: Publish, html: str, files: Option<Vec<FolderFile>>, made: Option<str>) -> str needs { sql.Db, Site, Memory, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let done = publish(p, html, files)?
     let w = std.json.Writer.new()
     w.begin_object()
     put_page(mut w, done.page, done.revision.title)
     put_revision(mut w, p.slug, done.revision)
     w.field_str("revisionsUrl", "${Site.url()}/p/${p.slug}/revisions")
     put_digest(mut w, html)
+    let count = files_of(p.slug, done.revision.number)?.len()
+    if count > 0 { w.field_u64("files", count) }
     w.field_bool("unchanged", done.unchanged)
     if made is .Some(password) { w.field_str("password", password) }
     w.end_object()
@@ -305,9 +308,15 @@ fn unknown_upload() -> Answer { Answer { status: 404, body: "{\"error\":\"This u
 fn receive_upload(token: str, file: [u8]) -> Answer needs { sql.Db, Site, Memory, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let upload = Memory.take_upload(sha256_hex(token)) ?? return unknown_upload()
     if upload.expires_at < now_ms() { return unknown_upload() }
-    if file.len() == 0 || file.len() > MAX_HTML { return Answer { status: 413, body: "{\"error\":\"The file must be between 1 byte and $MAX_HTML bytes.\"}" } }
-    let html = std.text.from_utf8_slice(file) ?? return Answer { status: 400, body: "{\"error\":\"The file is not UTF-8 text.\"}" }
-    Answer { status: 200, body: publish_document(upload.publish, html, .None)? }
+    let (html, files) = try { read_upload(file)? } catch { Refused { message } => return Answer { status: 400, body: "{\"error\":${std.json.encode("$message Ask for a new address.")}}" } }
+    Answer { status: 200, body: publish_document(upload.publish, html, files, .None)? }
+}
+
+/// One document, or a zipped folder of them.
+priv fn read_upload(file: [u8]) -> (str, Option<Vec<FolderFile>>) fails { Refused } {
+    if !is_zip(file) { return (document_text(file, "The file")?, .None) }
+    let folder = open_folder(file)?
+    (folder.html, .Some(folder.files))
 }
 
 priv fn list_pages() -> str needs { sql.Db, Site, Memory } fails { sql.Error } {
@@ -333,6 +342,21 @@ priv fn get_page(slug: str, number: Option<i64>, with_html: bool) -> str needs {
     put_page(mut w, page, found.title)
     put_revision(mut w, slug, found.revision())
     put_digest(mut w, found.html)
+    let files = files_of(slug, found.number)?
+    if !files.is_empty() {
+        let lock = lock_of(slug)? ?? fail no_page(slug)
+        w.field_str("filesUrl", "${Site.url()}${files_address(slug, found.number, found.created_at, lock.hash)?}")
+        w.key("files")
+        w.begin_array()
+        for f in files {
+            w.begin_object()
+            w.field_str("path", f.path)
+            w.field_i64("bytes", f.bytes)
+            w.field_str("sha256", f.sha256)
+            w.end_object()
+        }
+        w.end_array()
+    }
     if with_html { w.field_str("html", found.html) }
     w.end_object()
     w.finish()

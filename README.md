@@ -41,6 +41,21 @@ for 30 days. Changing or removing the password ends every cookie it gave out. Af
 passwords in ten minutes, a page stops checking until the ten minutes pass. The owner's browser
 opens every page without a password.
 
+## Pages with files
+
+A page can be one HTML file, or a folder: an `index.html` at its top, and the images, styles, scripts
+and further pages it links to with relative addresses. An agent sends the folder as a zip, at most
+20 MB unpacked and 500 files. Hidden files (`.env`, `.git`) are left out.
+
+Files belong to a revision, so earlier revisions keep theirs, and each is stored once however many
+revisions have it. Publishing only new HTML keeps the files, so a page can be edited without sending
+them again. Sending a folder replaces them all.
+
+They are served under `/p/<slug>/<number>/<key>/`. On a page with a password the key stands in for the
+password, because the sandbox keeps the browser from sending cookies with images and styles. So anyone
+given such an address can open that one file, until the password or the revision changes. The other
+pages of the folder still ask for the password.
+
 ## Agent HTML is sandboxed
 
 Pages are written by agents, and their scripts run. Every page is served with
@@ -66,19 +81,19 @@ cannot sign in gets a token made under Agents, sent as a bearer token or as `?to
 | `replace_latest_revision` | a force push: overwrites the latest revision, keeping its number; the old document is gone | no |
 | `set_page_password` | protects a page, changes its password, or makes it public, without publishing | yes |
 | `list_pages` | every page with its address, title, password or not, revision count | yes |
-| `get_page` | a page's HTML, latest or by revision | yes |
+| `get_page` | a page's HTML, latest or by revision, and its files | yes |
 | `list_revisions` | a page's revisions with numbers, notes, authors and addresses | yes |
 | `delete_page` | removes a page and all its revisions | no |
 
 Republishing a document identical to the latest revision adds nothing and says `unchanged`,
 since agents retry. Each revision records the name of the agent that published it.
 
-**Publishing a file from disk.** An agent that has the page as a file should not read it into its
-context and write it out again as an argument. Called without `html`, `publish_page` and
+**Publishing from disk.** An agent that has the page as a file or a folder should not read it into
+its context and write it out again as an argument. Called without `html`, `publish_page` and
 `replace_latest_revision` answer with a one-time upload address (`/upload/<token>`, good for 15
-minutes) and a `curl` command; sending the file there publishes it with the other arguments from
-that call, and answers as the tool would have. The token is the credential, so the address works
-once, and the server reads the body only after the token checks out.
+minutes) and a command for each; sending the file or the zipped folder there publishes it with the
+other arguments from that call, and answers as the tool would have. The token is the credential, so
+the address works once, and the server reads the body only after the token checks out.
 
 **Checking what was stored.** Every publish and `get_page` answer has the document's `sha256` and
 size in `bytes`, computed over the exact bytes (an upload keeps a byte order mark). `get_page` with
@@ -95,6 +110,7 @@ server/src/
   main.blood     the routes and the wiring
   store.blood    pages, revisions and passwords, in SQLite
   viewer.blood   what visitors see at /p/: pages, the password prompt, the revision list
+  files.blood    the files next to a page's document, and the zip they come in
   tools.blood    the agent tools
   mcp.blood      the MCP endpoint, showing each agent only its tools
   agents.blood   agents and the OAuth server

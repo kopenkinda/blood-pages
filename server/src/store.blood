@@ -122,12 +122,13 @@ fn lock_of(slug: str) -> Option<Lock> needs { sql.Db } fails { sql.Error } {
 }
 
 /// Adds a revision, making the page if it is new. A document identical to the latest revision, with
-/// the same title, adds nothing (`unchanged`), since agents retry; a password change still applies.
-fn publish(p: Publish, html: str) -> Published needs { sql.Db, Memory, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+/// the same title and files, adds nothing (`unchanged`), since agents retry; a password change still
+/// applies. Without `files` the new revision has the latest one's, so a page can be edited by its HTML alone.
+fn publish(p: Publish, html: str, files: Option<Vec<FolderFile>> = .None) -> Published needs { sql.Db, Memory, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let hash: Option<str> = if p.password is .Set(password) { .Some(hash_password(password)?) } else { .None }
     // One transaction, so a page never exists without a revision.
     let tx = sql.Db.begin(.Immediate)?
-    let published = try { provide { sql.InTx(tx) } { save(p, html, hash)? } } catch {
+    let published = try { provide { sql.InTx(tx) } { save(p, html, hash, files)? } } catch {
         e => {
             sql.Db.rollback(tx) ?? ()
             fail e
@@ -138,7 +139,7 @@ fn publish(p: Publish, html: str) -> Published needs { sql.Db, Memory, std.sys.C
     published
 }
 
-priv fn save(p: Publish, html: str, hash: Option<str>) -> Published needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn save(p: Publish, html: str, hash: Option<str>, files: Option<Vec<FolderFile>>) -> Published needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_ms()
     let slug: str = p.slug.clone()
     let lock = lock_of(slug)?
@@ -152,8 +153,10 @@ priv fn save(p: Publish, html: str, hash: Option<str>) -> Published needs { sql.
     if title.is_empty() { title = title_of(html) }
     if title.is_empty() { title = if latest is .Some(l) { l.title.clone() } else { slug.clone() } }
     let number: i64 = 1
+    let before = if latest is .Some(l) { files_of(slug, l.number)? } else { [] }
+    let wanted = if files is .Some(sent) { keep_content(sent)? } else { before.clone() }
     if latest is .Some(l) {
-        if l.html == html && l.title == title {
+        if l.html == html && l.title == title && wanted == before {
             return Published { page: page_after(p, lock, hash, l.revision()), revision: l.revision(), unchanged: true }
         }
         // A force push takes the latest's number, so it overwrites it; otherwise the next number.
@@ -161,6 +164,8 @@ priv fn save(p: Publish, html: str, hash: Option<str>) -> Published needs { sql.
     }
     let revision = Revision { number, title, note: cut(trimmed(p.note ?? ""), 500), by: p.by.clone(), created_at: now }
     let _ = sql"INSERT OR REPLACE INTO revision (slug, number, title, note, by, html, createdAt) VALUES ($slug, $number, ${revision.title}, ${revision.note}, ${revision.by}, $html, $now)".exec()?
+    if !wanted.is_empty() || !before.is_empty() { set_files(slug, number, wanted)? }
+    if p.replace { drop_unused_content()? }
     Published { page: page_after(p, lock, hash, revision), revision, unchanged: false }
 }
 
@@ -195,6 +200,8 @@ fn set_password(slug: str, password: Option<str>) -> Option<PageInfo> needs { sq
 fn remove_page(slug: str) -> bool needs { sql.Db, Memory } fails { sql.Error } {
     let removed = sql.tx_write(|mut tx: sql.Tx| -> bool {
         let _ = tx.exec(sql"DELETE FROM revision WHERE slug = $slug")?
+        let _ = tx.exec(sql"DELETE FROM file WHERE slug = $slug")?
+        let _ = tx.exec(sql"DELETE FROM file_content WHERE sha256 NOT IN (SELECT sha256 FROM file)")?
         tx.exec(sql"DELETE FROM page WHERE slug = $slug")? > 0
     })?
     Memory.keep_page_list(.None)
@@ -214,12 +221,15 @@ fn opens(slug: str, hash: str, given: Option<str>) -> bool needs { sql.Db } fail
     std.crypto.ct_eq(cookie, page_signature(slug, hash)?)
 }
 
-priv fn page_signature(slug: str, hash: str) -> str needs { sql.Db } fails { sql.Error } {
+priv fn page_signature(slug: str, hash: str) -> str needs { sql.Db } fails { sql.Error } { signed("$slug\n$hash")? }
+
+/// A signature only this server can make.
+fn signed(text: str) -> str needs { sql.Db } fails { sql.Error } {
     let key = kv_get("cookieSecret")? ?? fail .NotFound
-    std.enc.base64_str(std.crypto.hmac_sha256(key, "$slug\n$hash"), .UrlNoPad)
+    std.enc.base64_str(std.crypto.hmac_sha256(key, text), .UrlNoPad)
 }
 
-/// Signs page cookies. Made once and kept, so visitors stay in across restarts.
+/// Signs page cookies and the addresses of pages' files. Made once and kept, so visitors stay in across restarts.
 fn prepare_cookie_secret() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     if kv_get("cookieSecret")? is .None { kv_put("cookieSecret", secret(32)?)? }
 }
